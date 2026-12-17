@@ -18,34 +18,73 @@ const GIFT_EVENT = ttlc.WebcastEvent?.GIFT || 'gift';
 const DISCONNECT_EVENT = ttlc.ControlEvent?.DISCONNECTED || 'disconnected';
 const ERROR_EVENT = ttlc.ControlEvent?.ERROR || 'error';
 
-const studioState = {
-  komalMode: 'mode1',
-  hostName: 'Host',
-  hostBottomName: 'Enigma INVKER',
-  hostVideo: { active: false, src: '' },
-  hostImage: { active: false, src: '' },
-  hostPhoto: { active: false, src: '' },
-  slots: {},
-  slotOrder: [],
-  media: {},
-  customGifts: [],
-  giftNames: {},
-  autoGiftRule: {
-    enabled: false,
-    rules: [{ minCoins: 1, maxCoins: 10, rewardId: 'catalog_109' }]
+const rooms = new Map();
+
+function sanitizeRoomId(raw) {
+  let decoded = '';
+  try {
+    decoded = decodeURIComponent(String(raw || ''));
+  } catch {
+    decoded = String(raw || '');
   }
-};
+  const r = decoded.trim();
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(r)) return 'default';
+  return r;
+}
 
-let liveStatus = {
-  connected: false,
-  connecting: false,
-  username: '',
-  error: ''
-};
+function sanitizeMediaKey(raw) {
+  let decoded = '';
+  try {
+    decoded = decodeURIComponent(String(raw || ''));
+  } catch {
+    decoded = String(raw || '');
+  }
+  const key = decoded.trim();
+  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(key)) return '';
+  return key;
+}
 
-let activeTikTokConn = null;
-let tikTokConnGen = 0;
-const streakTracker = new Map();
+function createInitialStudioState() {
+  return {
+    komalMode: 'mode1',
+    hostName: 'Host',
+    hostBottomName: 'Enigma INVKER',
+    hostVideo: { active: false, src: '' },
+    hostImage: { active: false, src: '' },
+    hostPhoto: { active: false, src: '' },
+    slots: {},
+    slotOrder: [],
+    media: {},
+    customGifts: [],
+    giftNames: {},
+    autoGiftRule: {
+      enabled: false,
+      rules: [{ minCoins: 1, maxCoins: 10, rewardId: 'catalog_109' }]
+    }
+  };
+}
+
+function getRoom(rawRoomId) {
+  const id = sanitizeRoomId(rawRoomId);
+  let room = rooms.get(id);
+  if (!room) {
+    room = {
+      id,
+      studioState: createInitialStudioState(),
+      liveStatus: {
+        connected: false,
+        connecting: false,
+        username: '',
+        error: ''
+      },
+      activeTikTokConn: null,
+      tikTokConnGen: 0,
+      streakTracker: new Map()
+    };
+    rooms.set(id, room);
+  }
+  return room;
+}
 
 function setCorsHeaders(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -58,12 +97,6 @@ function sendJson(res, status, data) {
   setCorsHeaders(res);
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(data));
-}
-
-function sanitizeMediaKey(raw) {
-  const key = decodeURIComponent(String(raw || '')).trim();
-  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(key)) return '';
-  return key;
 }
 
 function readJsonBody(req, maxBytes = 5 * 1024 * 1024) {
@@ -83,7 +116,7 @@ function readJsonBody(req, maxBytes = 5 * 1024 * 1024) {
       try {
         const text = Buffer.concat(chunks).toString('utf8') || '{}';
         resolve(JSON.parse(text));
-      } catch (e) {
+      } catch {
         reject(new Error('JSON tidak valid'));
       }
     });
@@ -119,19 +152,25 @@ const server = http.createServer(async (req, res) => {
   }
 
   let pathname = '/';
+  let queryRoom = '';
   try {
-    pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    const parsed = new URL(req.url || '/', 'http://localhost');
+    pathname = parsed.pathname;
+    queryRoom = parsed.searchParams.get('room') || '';
   } catch {
     pathname = '/';
   }
 
   if (req.method === 'GET' && (pathname === '/' || pathname === '/health')) {
+    const room = getRoom(queryRoom);
     sendJson(res, 200, {
       ok: true,
       service: 'jirun-komal-live-backend',
-      connected: liveStatus.connected,
-      connecting: liveStatus.connecting,
-      username: liveStatus.username
+      activeRooms: rooms.size,
+      room: room.id,
+      connected: room.liveStatus.connected,
+      connecting: room.liveStatus.connecting,
+      username: room.liveStatus.username
     });
     return;
   }
@@ -139,8 +178,9 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && pathname === '/api/studio-action') {
     try {
       const payload = await readJsonBody(req);
-      handleStudioAction(payload);
-      sendJson(res, 200, { ok: true });
+      const roomId = sanitizeRoomId(queryRoom || payload.room || payload.roomId);
+      handleStudioAction(roomId, payload);
+      sendJson(res, 200, { ok: true, room: roomId });
     } catch (err) {
       sendJson(res, 400, { ok: false, error: err.message });
     }
@@ -154,7 +194,9 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    const filePath = path.join(UPLOAD_DIR, key);
+    const room = getRoom(queryRoom);
+    const roomDir = path.join(UPLOAD_DIR, room.id);
+    const filePath = path.join(roomDir, key);
 
     if (req.method === 'POST') {
       try {
@@ -163,16 +205,18 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { ok: false, error: 'File kosong' });
           return;
         }
+        await fs.promises.mkdir(roomDir, { recursive: true });
         await fs.promises.writeFile(filePath, buf);
         const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
         const media = {
           key,
+          room: room.id,
           mime,
           size: buf.length,
           updatedAt: Date.now()
         };
-        studioState.media[key] = media;
-        broadcast({ type: 'STUDIO_MEDIA_UPDATED', key, media });
+        room.studioState.media[key] = media;
+        broadcastToRoom(room.id, { type: 'STUDIO_MEDIA_UPDATED', key, media });
         sendJson(res, 200, { ok: true, media });
       } catch (err) {
         sendJson(res, 400, { ok: false, error: err.message });
@@ -183,8 +227,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'DELETE') {
       try {
         if (fs.existsSync(filePath)) await fs.promises.unlink(filePath);
-        delete studioState.media[key];
-        broadcast({ type: 'STUDIO_MEDIA_UPDATED', key, media: null });
+        delete room.studioState.media[key];
+        broadcastToRoom(room.id, { type: 'STUDIO_MEDIA_UPDATED', key, media: null });
         sendJson(res, 200, { ok: true });
       } catch (err) {
         sendJson(res, 500, { ok: false, error: err.message });
@@ -201,7 +245,12 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    const filePath = path.join(UPLOAD_DIR, key);
+    const room = getRoom(queryRoom);
+    let filePath = path.join(UPLOAD_DIR, room.id, key);
+    if (!fs.existsSync(filePath) && room.id === 'default') {
+      const legacyPath = path.join(UPLOAD_DIR, key);
+      if (fs.existsSync(legacyPath)) filePath = legacyPath;
+    }
     if (!fs.existsSync(filePath)) {
       res.writeHead(404);
       res.end('Not found');
@@ -211,7 +260,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const stat = await fs.promises.stat(filePath);
       const total = stat.size;
-      const mime = studioState.media[key]?.mime || 'application/octet-stream';
+      const mime = room.studioState.media[key]?.mime || 'application/octet-stream';
       const range = req.headers.range;
 
       res.setHeader('Accept-Ranges', 'bytes');
@@ -251,10 +300,11 @@ const server = http.createServer(async (req, res) => {
 
 const wss = new WebSocketServer({ server });
 
-function broadcast(obj) {
+function broadcastToRoom(roomId, obj) {
+  const id = sanitizeRoomId(roomId);
   const msg = JSON.stringify(obj);
   for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN) {
+    if (client.readyState === WebSocket.OPEN && client.roomId === id) {
       try {
         client.send(msg);
       } catch {}
@@ -262,32 +312,34 @@ function broadcast(obj) {
   }
 }
 
-function broadcastStatus() {
-  broadcast({ type: 'status', ...liveStatus });
+function broadcastStatus(room) {
+  broadcastToRoom(room.id, { type: 'status', ...room.liveStatus });
 }
 
-function handleStudioAction(data) {
+function handleStudioAction(roomId, data) {
   if (!data || typeof data !== 'object') return;
+  const room = getRoom(roomId);
+  const studioState = room.studioState;
   const action = String(data.action || '').trim();
 
   if (action === 'SET_KOMAL_MODE' || action === 'UPDATE_KOMAL_MODE') {
     const mode = ['mode1', 'mode2', 'mode3'].includes(data.mode) ? data.mode : 'mode1';
     studioState.komalMode = mode;
-    broadcast({ type: 'STUDIO_EVENT', event: { type: 'SET_KOMAL_MODE', mode } });
+    broadcastToRoom(room.id, { type: 'STUDIO_EVENT', event: { type: 'SET_KOMAL_MODE', mode } });
     return;
   }
 
   if (action === 'UPDATE_HOST_BOTTOM_NAME') {
     const name = String(data.name || 'Enigma INVKER').trim().slice(0, 35) || 'Enigma INVKER';
     studioState.hostBottomName = name;
-    broadcast({ type: 'STUDIO_EVENT', event: { type: 'UPDATE_HOST_BOTTOM_NAME', name } });
+    broadcastToRoom(room.id, { type: 'STUDIO_EVENT', event: { type: 'UPDATE_HOST_BOTTOM_NAME', name } });
     return;
   }
 
   if (action === 'UPDATE_HOST_NAME') {
     const name = String(data.name || 'Host').trim().slice(0, 25) || 'Host';
     studioState.hostName = name;
-    broadcast({ type: 'STUDIO_EVENT', event: { type: 'UPDATE_HOST_NAME', name } });
+    broadcastToRoom(room.id, { type: 'STUDIO_EVENT', event: { type: 'UPDATE_HOST_NAME', name } });
     return;
   }
 
@@ -296,7 +348,7 @@ function handleStudioAction(data) {
     studioState.hostVideo = { active: false, src: '' };
     studioState.hostImage = { active: true, src };
     studioState.hostPhoto = { active: true, src };
-    broadcast({ type: 'STUDIO_EVENT', event: { type: 'SET_HOST_IMAGE', src, mediaType: 'image' } });
+    broadcastToRoom(room.id, { type: 'STUDIO_EVENT', event: { type: 'SET_HOST_IMAGE', src, mediaType: 'image' } });
     return;
   }
 
@@ -305,7 +357,7 @@ function handleStudioAction(data) {
     studioState.hostImage = { active: false, src: '' };
     studioState.hostPhoto = { active: false, src: '' };
     studioState.hostVideo = { active: true, src };
-    broadcast({ type: 'STUDIO_EVENT', event: { type: 'SET_HOST_VIDEO', src } });
+    broadcastToRoom(room.id, { type: 'STUDIO_EVENT', event: { type: 'SET_HOST_VIDEO', src } });
     return;
   }
 
@@ -313,7 +365,7 @@ function handleStudioAction(data) {
     studioState.hostVideo = { active: false, src: '' };
     studioState.hostImage = { active: false, src: '' };
     studioState.hostPhoto = { active: false, src: '' };
-    broadcast({ type: 'STUDIO_EVENT', event: { type: 'RESET_HOST_MEDIA' } });
+    broadcastToRoom(room.id, { type: 'STUDIO_EVENT', event: { type: 'RESET_HOST_MEDIA' } });
     return;
   }
 
@@ -324,7 +376,7 @@ function handleStudioAction(data) {
     if (data.slotAction === 'clear_slot' || data.action === 'clear_slot') {
       studioState.slots[n] = null;
       studioState.slotOrder = studioState.slotOrder.filter(x => x !== n);
-      broadcast({ type: 'STUDIO_EVENT', event: { type: 'UPDATE_SLOT', slotNum: n, action: 'clear_slot' } });
+      broadcastToRoom(room.id, { type: 'STUDIO_EVENT', event: { type: 'UPDATE_SLOT', slotNum: n, action: 'clear_slot' } });
       return;
     }
 
@@ -341,7 +393,7 @@ function handleStudioAction(data) {
     studioState.slotOrder.push(n);
 
     if (action === 'UPDATE_SLOT') {
-      broadcast({ type: 'STUDIO_EVENT', event: { type: 'UPDATE_SLOT', ...slotObj } });
+      broadcastToRoom(room.id, { type: 'STUDIO_EVENT', event: { type: 'UPDATE_SLOT', ...slotObj } });
     }
     return;
   }
@@ -357,7 +409,7 @@ function handleStudioAction(data) {
   if (action === 'CLEAR_ALL_SLOTS') {
     studioState.slots = {};
     studioState.slotOrder = [];
-    broadcast({ type: 'STUDIO_EVENT', event: { type: 'CLEAR_ALL_SLOTS' } });
+    broadcastToRoom(room.id, { type: 'STUDIO_EVENT', event: { type: 'CLEAR_ALL_SLOTS' } });
     return;
   }
 
@@ -366,7 +418,7 @@ function handleStudioAction(data) {
     if (Number.isInteger(t) && t >= 1 && t <= 9 && studioState.slots[t]) {
       studioState.slots[t].initialPoin = Number(studioState.slots[t].initialPoin || 0) + Number(data.increment || 0);
     }
-    broadcast({
+    broadcastToRoom(room.id, {
       type: 'STUDIO_EVENT',
       event: {
         type: 'PLAY_GIFT',
@@ -376,6 +428,8 @@ function handleStudioAction(data) {
         increment: Number(data.increment || 0),
         badgeImg: data.badgeImg || '',
         src: data.src || '',
+        videoUrl: data.videoUrl || data.src || '',
+        fallbackSrc: data.fallbackSrc || '',
         iconOnly: data.iconOnly === true,
         showGiftVideo: data.showGiftVideo !== false
       }
@@ -388,7 +442,7 @@ function handleStudioAction(data) {
     if (data.giftNames && typeof data.giftNames === 'object') studioState.giftNames = data.giftNames;
     if (data.autoGiftRule && typeof data.autoGiftRule === 'object') studioState.autoGiftRule = data.autoGiftRule;
     if (data.komalMode) studioState.komalMode = data.komalMode;
-    broadcast({
+    broadcastToRoom(room.id, {
       type: 'STUDIO_CONFIG_UPDATED',
       customGifts: studioState.customGifts,
       giftNames: studioState.giftNames,
@@ -398,18 +452,19 @@ function handleStudioAction(data) {
   }
 }
 
-async function disconnectTikTok(silent = false) {
-  tikTokConnGen++;
-  streakTracker.clear();
-  if (activeTikTokConn) {
+async function disconnectTikTok(roomId, silent = false) {
+  const room = getRoom(roomId);
+  room.tikTokConnGen++;
+  room.streakTracker.clear();
+  if (room.activeTikTokConn) {
     try {
-      await activeTikTokConn.disconnect();
+      await room.activeTikTokConn.disconnect();
     } catch {}
-    activeTikTokConn = null;
+    room.activeTikTokConn = null;
   }
   if (!silent) {
-    liveStatus = { connected: false, connecting: false, username: '', error: '' };
-    broadcastStatus();
+    room.liveStatus = { connected: false, connecting: false, username: '', error: '' };
+    broadcastStatus(room);
   }
 }
 
@@ -440,19 +495,20 @@ function parseTikTokGiftEvent(ev) {
   return { uniqueId, nickname, avatar, giftId, giftName, giftImage, unitDiamonds, giftType, repeatCount, repeatEnd, groupId };
 }
 
-async function connectTikTok(rawUsername) {
+async function connectTikTok(roomId, rawUsername) {
+  const room = getRoom(roomId);
   const username = String(rawUsername || '').trim().replace(/^@/, '').split(/[/?#]/)[0];
   if (!/^[a-zA-Z0-9._]{2,30}$/.test(username)) {
-    liveStatus = { connected: false, connecting: false, username: '', error: 'Username TikTok tidak valid' };
-    broadcastStatus();
+    room.liveStatus = { connected: false, connecting: false, username: '', error: 'Username TikTok tidak valid' };
+    broadcastStatus(room);
     return;
   }
 
-  await disconnectTikTok(true);
-  const myGen = ++tikTokConnGen;
+  await disconnectTikTok(room.id, true);
+  const myGen = ++room.tikTokConnGen;
 
-  liveStatus = { connected: false, connecting: true, username, error: '' };
-  broadcastStatus();
+  room.liveStatus = { connected: false, connecting: true, username, error: '' };
+  broadcastStatus(room);
 
   try {
     const options = { enableExtendedGiftInfo: true };
@@ -462,29 +518,29 @@ async function connectTikTok(rawUsername) {
     }
 
     const conn = new TikTokConn(username, options);
-    activeTikTokConn = conn;
+    room.activeTikTokConn = conn;
 
     conn.on(GIFT_EVENT, ev => {
-      if (myGen !== tikTokConnGen) return;
+      if (myGen !== room.tikTokConnGen) return;
       const g = parseTikTokGiftEvent(ev);
       if (!g.uniqueId) return;
 
       let deltaCount = g.repeatCount;
       if (g.giftType === 1) {
         const sKey = `${g.uniqueId.toLowerCase()}::${g.giftId}::${g.groupId}`;
-        const prev = streakTracker.get(sKey) || 0;
+        const prev = room.streakTracker.get(sKey) || 0;
         if (g.repeatEnd) {
-          streakTracker.delete(sKey);
+          room.streakTracker.delete(sKey);
           if (g.repeatCount <= prev) return;
           deltaCount = g.repeatCount - prev;
         } else {
           if (g.repeatCount <= prev) return;
           deltaCount = g.repeatCount - prev;
-          streakTracker.set(sKey, g.repeatCount);
+          room.streakTracker.set(sKey, g.repeatCount);
         }
       }
 
-      broadcast({
+      broadcastToRoom(room.id, {
         type: 'gift',
         username: g.uniqueId,
         nickname: g.nickname,
@@ -500,48 +556,55 @@ async function connectTikTok(rawUsername) {
     });
 
     conn.on(DISCONNECT_EVENT, () => {
-      if (myGen !== tikTokConnGen) return;
-      liveStatus = { connected: false, connecting: false, username: '', error: 'Koneksi LIVE terputus dari TikTok' };
-      broadcastStatus();
+      if (myGen !== room.tikTokConnGen) return;
+      room.liveStatus = { connected: false, connecting: false, username: '', error: 'Koneksi LIVE terputus dari TikTok' };
+      broadcastStatus(room);
     });
 
     conn.on(ERROR_EVENT, err => {
-      if (myGen !== tikTokConnGen) return;
-      console.error('TikTok LIVE error:', err?.message || err);
+      if (myGen !== room.tikTokConnGen) return;
+      console.error(`[Room ${room.id}] TikTok LIVE error:`, err?.message || err);
     });
 
     await conn.connect();
-    if (myGen !== tikTokConnGen) {
+    if (myGen !== room.tikTokConnGen) {
       try { await conn.disconnect(); } catch {}
       return;
     }
 
-    liveStatus = { connected: true, connecting: false, username, error: '' };
-    broadcastStatus();
-    console.log(`Terhubung ke TikTok LIVE: @${username}`);
+    room.liveStatus = { connected: true, connecting: false, username, error: '' };
+    broadcastStatus(room);
+    console.log(`[Room ${room.id}] Terhubung ke TikTok LIVE: @${username}`);
   } catch (err) {
-    if (myGen !== tikTokConnGen) return;
-    activeTikTokConn = null;
-    liveStatus = {
+    if (myGen !== room.tikTokConnGen) return;
+    room.activeTikTokConn = null;
+    room.liveStatus = {
       connected: false,
       connecting: false,
       username,
       error: err?.message || 'Gagal terhubung ke TikTok LIVE (pastikan akun sedang LIVE)'
     };
-    broadcastStatus();
-    console.error('Gagal connect TikTok LIVE:', err?.message || err);
+    broadcastStatus(room);
+    console.error(`[Room ${room.id}] Gagal connect TikTok LIVE:`, err?.message || err);
   }
 }
 
-wss.on('connection', ws => {
+wss.on('connection', (ws, req) => {
+  let reqRoom = '';
+  try {
+    reqRoom = new URL(req.url || '/', 'http://localhost').searchParams.get('room') || '';
+  } catch {}
+  ws.roomId = sanitizeRoomId(reqRoom);
   ws.isAlive = true;
+
   ws.on('pong', () => {
     ws.isAlive = true;
   });
 
+  const room = getRoom(ws.roomId);
   try {
-    ws.send(JSON.stringify({ type: 'status', ...liveStatus }));
-    ws.send(JSON.stringify({ type: 'STUDIO_SYNC', state: studioState }));
+    ws.send(JSON.stringify({ type: 'status', ...room.liveStatus }));
+    ws.send(JSON.stringify({ type: 'STUDIO_SYNC', state: room.studioState }));
   } catch {}
 
   ws.on('message', raw => {
@@ -551,12 +614,22 @@ wss.on('connection', ws => {
     } catch {
       return;
     }
+    if (data.type === 'JOIN_ROOM') {
+      ws.roomId = sanitizeRoomId(data.room || data.roomId);
+      const nextRoom = getRoom(ws.roomId);
+      try {
+        ws.send(JSON.stringify({ type: 'status', ...nextRoom.liveStatus }));
+        ws.send(JSON.stringify({ type: 'STUDIO_SYNC', state: nextRoom.studioState }));
+      } catch {}
+      return;
+    }
+    const targetRoomId = sanitizeRoomId(data.room || data.roomId || ws.roomId);
     if (data.type === 'setTikTokUsername') {
-      connectTikTok(data.username);
+      connectTikTok(targetRoomId, data.username);
     } else if (data.type === 'disconnectTikTok') {
-      disconnectTikTok(false);
+      disconnectTikTok(targetRoomId, false);
     } else if (data.type === 'STUDIO_ACTION') {
-      handleStudioAction(data);
+      handleStudioAction(targetRoomId, data);
     }
   });
 });
@@ -575,5 +648,5 @@ const keepAliveTimer = setInterval(() => {
 wss.on('close', () => clearInterval(keepAliveTimer));
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`JIRUN KOMAL Backend berjalan di port ${PORT}`);
+  console.log(`JIRUN KOMAL Backend (Multi-Room) berjalan di port ${PORT}`);
 });
