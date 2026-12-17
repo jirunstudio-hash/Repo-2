@@ -60,6 +60,10 @@ function createInitialStudioState() {
     autoGiftRule: {
       enabled: false,
       rules: [{ minCoins: 1, maxCoins: 10, rewardId: 'catalog_109' }]
+    },
+    permissions: {
+      autoJoinEnabled: true,
+      manualJoinEnabled: true
     }
   };
 }
@@ -369,6 +373,44 @@ function handleStudioAction(roomId, data) {
     return;
   }
 
+  if (action === 'FORCE_LOGOUT') {
+    const reason = String(data.reason || 'Akses akun Anda dihentikan oleh Admin.');
+    studioState.permissions = {
+      active: false,
+      autoJoinEnabled: false,
+      manualJoinEnabled: false
+    };
+    if (room.activeTikTokConn) {
+      disconnectTikTok(room.id, false);
+    }
+    broadcastToRoom(room.id, {
+      type: 'STUDIO_EVENT',
+      event: { type: 'FORCE_LOGOUT', reason }
+    });
+    return;
+  }
+
+  if (action === 'SYNC_PERMISSIONS') {
+    const p = data.permissions && typeof data.permissions === 'object' ? data.permissions : {};
+    studioState.permissions = {
+      active: p.active !== false,
+      autoJoinEnabled: p.autoJoinEnabled !== false,
+      manualJoinEnabled: p.manualJoinEnabled !== false
+    };
+    if (!studioState.permissions.autoJoinEnabled && room.activeTikTokConn) {
+      disconnectTikTok(room.id, false);
+    }
+    broadcastToRoom(room.id, {
+      type: 'STUDIO_CONFIG_UPDATED',
+      permissions: studioState.permissions
+    });
+    return;
+  }
+
+  if (action === 'AUTO_REGISTER_SLOT' && studioState.permissions?.autoJoinEnabled === false) {
+    return;
+  }
+
   if (action === 'UPDATE_SLOT' || action === 'AUTO_REGISTER_SLOT') {
     const n = Number(data.slotNum);
     if (!Number.isInteger(n) || n < 1 || n > 9) return;
@@ -442,12 +484,24 @@ function handleStudioAction(roomId, data) {
     if (data.giftNames && typeof data.giftNames === 'object') studioState.giftNames = data.giftNames;
     if (data.autoGiftRule && typeof data.autoGiftRule === 'object') studioState.autoGiftRule = data.autoGiftRule;
     if (data.komalMode) studioState.komalMode = data.komalMode;
+    if (data.permissions && typeof data.permissions === 'object') {
+      const prevActive = studioState.permissions?.active !== false;
+      studioState.permissions = {
+        active: typeof data.permissions.active === 'boolean' ? data.permissions.active : prevActive,
+        autoJoinEnabled: data.permissions.autoJoinEnabled !== false,
+        manualJoinEnabled: data.permissions.manualJoinEnabled !== false
+      };
+      if (!studioState.permissions.autoJoinEnabled && room.activeTikTokConn) {
+        disconnectTikTok(room.id, false);
+      }
+    }
     broadcastToRoom(room.id, {
       type: 'STUDIO_CONFIG_UPDATED',
       customGifts: studioState.customGifts,
       giftNames: studioState.giftNames,
       autoGiftRule: studioState.autoGiftRule,
-      komalMode: studioState.komalMode
+      komalMode: studioState.komalMode,
+      permissions: studioState.permissions
     });
   }
 }
@@ -497,6 +551,16 @@ function parseTikTokGiftEvent(ev) {
 
 async function connectTikTok(roomId, rawUsername) {
   const room = getRoom(roomId);
+  if (room.studioState.permissions?.autoJoinEnabled === false) {
+    room.liveStatus = {
+      connected: false,
+      connecting: false,
+      username: '',
+      error: 'Fitur penonton naik otomatis dinonaktifkan oleh Admin'
+    };
+    broadcastStatus(room);
+    return;
+  }
   const username = String(rawUsername || '').trim().replace(/^@/, '').split(/[/?#]/)[0];
   if (!/^[a-zA-Z0-9._]{2,30}$/.test(username)) {
     room.liveStatus = { connected: false, connecting: false, username: '', error: 'Username TikTok tidak valid' };
