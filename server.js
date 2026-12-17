@@ -15,8 +15,6 @@ if (!fs.existsSync(UPLOAD_DIR)) {
 
 const TikTokConn = ttlc.TikTokLiveConnection || ttlc.WebcastPushConnection;
 const GIFT_EVENT = ttlc.WebcastEvent?.GIFT || 'gift';
-const LIKE_EVENT = ttlc.WebcastEvent?.LIKE || 'like';
-const ROOM_USER_EVENT = ttlc.WebcastEvent?.ROOM_USER || 'roomUser';
 const DISCONNECT_EVENT = ttlc.ControlEvent?.DISCONNECTED || 'disconnected';
 const ERROR_EVENT = ttlc.ControlEvent?.ERROR || 'error';
 
@@ -62,87 +60,7 @@ function createInitialStudioState() {
     autoGiftRule: {
       enabled: false,
       rules: [{ minCoins: 1, maxCoins: 10, rewardId: 'catalog_109' }]
-    },
-    permissions: {
-      autoJoinEnabled: true,
-      manualJoinEnabled: true
     }
-  };
-}
-
-function createEmptyLiveProfile() {
-  return {
-    uniqueId: '',
-    nickname: '',
-    avatar: '',
-    followers: null,
-    following: null,
-    likes: null,
-    viewerCount: null,
-    updatedAt: 0
-  };
-}
-
-function firstUrl(imgObj) {
-  if (!imgObj) return '';
-  if (typeof imgObj === 'string') return imgObj;
-  if (Array.isArray(imgObj.url_list) && imgObj.url_list[0]) return String(imgObj.url_list[0]);
-  if (Array.isArray(imgObj.urlList) && imgObj.urlList[0]) return String(imgObj.urlList[0]);
-  if (Array.isArray(imgObj.urls) && imgObj.urls[0]) return String(imgObj.urls[0]);
-  if (imgObj.url) return String(imgObj.url);
-  return '';
-}
-
-function numOrNull(v) {
-  if (v === undefined || v === null || v === '') return null;
-  const n = Number(v);
-  return Number.isFinite(n) && n >= 0 ? n : null;
-}
-
-function applyRoomInfoToProfile(room, info, fallbackUsername = '') {
-  const prev = room.liveProfile || createEmptyLiveProfile();
-  const root = info && typeof info === 'object' ? (info.data || info) : {};
-  const owner = root.owner || root.author || root.host || root.user || {};
-  const followInfo = owner.follow_info || owner.followInfo || root.follow_info || {};
-  const stats = root.stats || {};
-
-  const uniqueId = String(
-    owner.display_id || owner.uniqueId || owner.unique_id || prev.uniqueId || fallbackUsername || ''
-  ).replace(/^@/, '');
-  const nickname = String(owner.nickname || prev.nickname || uniqueId || fallbackUsername || '');
-  const avatar = String(
-    firstUrl(owner.avatar_large) ||
-    firstUrl(owner.avatarLarge) ||
-    firstUrl(owner.avatar_medium) ||
-    firstUrl(owner.avatarMedium) ||
-    firstUrl(owner.avatar_thumb) ||
-    firstUrl(owner.avatarThumb) ||
-    owner.profilePictureUrl ||
-    prev.avatar ||
-    ''
-  );
-  const followers = numOrNull(
-    followInfo.follower_count ?? followInfo.followerCount ?? owner.follower_count ?? owner.followerCount
-  );
-  const following = numOrNull(
-    followInfo.following_count ?? followInfo.followingCount ?? owner.following_count ?? owner.followingCount
-  );
-  const likes = numOrNull(
-    stats.like_count ?? stats.likeCount ?? root.like_count ?? root.likeCount ?? root.total_like_count ?? root.totalLikeCount
-  );
-  const viewerCount = numOrNull(
-    root.user_count ?? root.userCount ?? root.viewer_count ?? root.viewerCount ?? stats.viewer_count ?? stats.viewerCount
-  );
-
-  room.liveProfile = {
-    uniqueId,
-    nickname,
-    avatar,
-    followers: followers !== null ? followers : prev.followers,
-    following: following !== null ? following : prev.following,
-    likes: likes !== null ? likes : prev.likes,
-    viewerCount: viewerCount !== null ? viewerCount : prev.viewerCount,
-    updatedAt: Date.now()
   };
 }
 
@@ -159,7 +77,6 @@ function getRoom(rawRoomId) {
         username: '',
         error: ''
       },
-      liveProfile: createEmptyLiveProfile(),
       activeTikTokConn: null,
       tikTokConnGen: 0,
       streakTracker: new Map()
@@ -253,9 +170,7 @@ const server = http.createServer(async (req, res) => {
       room: room.id,
       connected: room.liveStatus.connected,
       connecting: room.liveStatus.connecting,
-      username: room.liveStatus.username,
-      error: room.liveStatus.error || '',
-      profile: room.liveProfile || createEmptyLiveProfile()
+      username: room.liveStatus.username
     });
     return;
   }
@@ -454,44 +369,6 @@ function handleStudioAction(roomId, data) {
     return;
   }
 
-  if (action === 'FORCE_LOGOUT') {
-    const reason = String(data.reason || 'Akses akun Anda dihentikan oleh Admin.');
-    studioState.permissions = {
-      active: false,
-      autoJoinEnabled: false,
-      manualJoinEnabled: false
-    };
-    if (room.activeTikTokConn) {
-      disconnectTikTok(room.id, false);
-    }
-    broadcastToRoom(room.id, {
-      type: 'STUDIO_EVENT',
-      event: { type: 'FORCE_LOGOUT', reason }
-    });
-    return;
-  }
-
-  if (action === 'SYNC_PERMISSIONS') {
-    const p = data.permissions && typeof data.permissions === 'object' ? data.permissions : {};
-    studioState.permissions = {
-      active: p.active !== false,
-      autoJoinEnabled: p.autoJoinEnabled !== false,
-      manualJoinEnabled: p.manualJoinEnabled !== false
-    };
-    if (!studioState.permissions.autoJoinEnabled && room.activeTikTokConn) {
-      disconnectTikTok(room.id, false);
-    }
-    broadcastToRoom(room.id, {
-      type: 'STUDIO_CONFIG_UPDATED',
-      permissions: studioState.permissions
-    });
-    return;
-  }
-
-  if (action === 'AUTO_REGISTER_SLOT' && studioState.permissions?.autoJoinEnabled === false) {
-    return;
-  }
-
   if (action === 'UPDATE_SLOT' || action === 'AUTO_REGISTER_SLOT') {
     const n = Number(data.slotNum);
     if (!Number.isInteger(n) || n < 1 || n > 9) return;
@@ -565,24 +442,12 @@ function handleStudioAction(roomId, data) {
     if (data.giftNames && typeof data.giftNames === 'object') studioState.giftNames = data.giftNames;
     if (data.autoGiftRule && typeof data.autoGiftRule === 'object') studioState.autoGiftRule = data.autoGiftRule;
     if (data.komalMode) studioState.komalMode = data.komalMode;
-    if (data.permissions && typeof data.permissions === 'object') {
-      const prevActive = studioState.permissions?.active !== false;
-      studioState.permissions = {
-        active: typeof data.permissions.active === 'boolean' ? data.permissions.active : prevActive,
-        autoJoinEnabled: data.permissions.autoJoinEnabled !== false,
-        manualJoinEnabled: data.permissions.manualJoinEnabled !== false
-      };
-      if (!studioState.permissions.autoJoinEnabled && room.activeTikTokConn) {
-        disconnectTikTok(room.id, false);
-      }
-    }
     broadcastToRoom(room.id, {
       type: 'STUDIO_CONFIG_UPDATED',
       customGifts: studioState.customGifts,
       giftNames: studioState.giftNames,
       autoGiftRule: studioState.autoGiftRule,
-      komalMode: studioState.komalMode,
-      permissions: studioState.permissions
+      komalMode: studioState.komalMode
     });
   }
 }
@@ -591,7 +456,6 @@ async function disconnectTikTok(roomId, silent = false) {
   const room = getRoom(roomId);
   room.tikTokConnGen++;
   room.streakTracker.clear();
-  room.liveProfile = createEmptyLiveProfile();
   if (room.activeTikTokConn) {
     try {
       await room.activeTikTokConn.disconnect();
@@ -633,16 +497,6 @@ function parseTikTokGiftEvent(ev) {
 
 async function connectTikTok(roomId, rawUsername) {
   const room = getRoom(roomId);
-  if (room.studioState.permissions?.autoJoinEnabled === false) {
-    room.liveStatus = {
-      connected: false,
-      connecting: false,
-      username: '',
-      error: 'Tidak terhubung ke TikTok LIVE'
-    };
-    broadcastStatus(room);
-    return;
-  }
   const username = String(rawUsername || '').trim().replace(/^@/, '').split(/[/?#]/)[0];
   if (!/^[a-zA-Z0-9._]{2,30}$/.test(username)) {
     room.liveStatus = { connected: false, connecting: false, username: '', error: 'Username TikTok tidak valid' };
@@ -701,29 +555,8 @@ async function connectTikTok(roomId, rawUsername) {
       });
     });
 
-    conn.on(LIKE_EVENT, ev => {
-      if (myGen !== room.tikTokConnGen) return;
-      if (!room.liveProfile) room.liveProfile = createEmptyLiveProfile();
-      const total = numOrNull(ev?.totalLikeCount ?? ev?.total_like_count);
-      const delta = numOrNull(ev?.likeCount ?? ev?.like_count);
-      if (total !== null) room.liveProfile.likes = total;
-      else if (delta !== null) room.liveProfile.likes = (room.liveProfile.likes || 0) + delta;
-      room.liveProfile.updatedAt = Date.now();
-    });
-
-    conn.on(ROOM_USER_EVENT, ev => {
-      if (myGen !== room.tikTokConnGen) return;
-      if (!room.liveProfile) room.liveProfile = createEmptyLiveProfile();
-      const vc = numOrNull(ev?.viewerCount ?? ev?.viewer_count);
-      if (vc !== null) {
-        room.liveProfile.viewerCount = vc;
-        room.liveProfile.updatedAt = Date.now();
-      }
-    });
-
     conn.on(DISCONNECT_EVENT, () => {
       if (myGen !== room.tikTokConnGen) return;
-      room.liveProfile = createEmptyLiveProfile();
       room.liveStatus = { connected: false, connecting: false, username: '', error: 'Koneksi LIVE terputus dari TikTok' };
       broadcastStatus(room);
     });
@@ -733,38 +566,14 @@ async function connectTikTok(roomId, rawUsername) {
       console.error(`[Room ${room.id}] TikTok LIVE error:`, err?.message || err);
     });
 
-    const connectState = await conn.connect();
+    await conn.connect();
     if (myGen !== room.tikTokConnGen) {
       try { await conn.disconnect(); } catch {}
       return;
     }
 
-    room.liveProfile = createEmptyLiveProfile();
-    room.liveProfile.uniqueId = username;
-    room.liveProfile.nickname = username;
-    room.liveProfile.updatedAt = Date.now();
-
-    if (connectState?.roomInfo) {
-      applyRoomInfoToProfile(room, connectState.roomInfo, username);
-    }
-
     room.liveStatus = { connected: true, connecting: false, username, error: '' };
     broadcastStatus(room);
-
-    // Ambil detail lengkap (foto profil, pengikut, mengikuti, likes) tanpa menghambat status LIVE
-    (async () => {
-      try {
-        let info = null;
-        if (typeof conn.getRoomInfo === 'function') info = await conn.getRoomInfo();
-        else if (typeof conn.fetchRoomInfo === 'function') info = await conn.fetchRoomInfo();
-        if (myGen === room.tikTokConnGen && info) {
-          applyRoomInfoToProfile(room, info, username);
-          broadcastToRoom(room.id, { type: 'status', ...room.liveStatus, profile: room.liveProfile });
-        }
-      } catch (e) {
-        console.warn(`[Room ${room.id}] Gagal ambil detail profil LIVE:`, e?.message || e);
-      }
-    })();
     console.log(`[Room ${room.id}] Terhubung ke TikTok LIVE: @${username}`);
   } catch (err) {
     if (myGen !== room.tikTokConnGen) return;
