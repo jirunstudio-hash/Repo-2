@@ -175,6 +175,23 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && pathname === '/api/rooms-status') {
+    const statusMap = {};
+    for (const [id, room] of rooms.entries()) {
+      if (room.liveStatus.connected || room.liveStatus.connecting) {
+        statusMap[id] = {
+          isLive: Boolean(room.liveStatus.connected),
+          connecting: Boolean(room.liveStatus.connecting),
+          displayName: room.liveStatus.username || '',
+          handle: room.liveStatus.username ? '@' + room.liveStatus.username : '',
+          avatar: ''
+        };
+      }
+    }
+    sendJson(res, 200, { ok: true, rooms: statusMap });
+    return;
+  }
+
   if (req.method === 'POST' && pathname === '/api/studio-action') {
     try {
       const payload = await readJsonBody(req);
@@ -321,6 +338,13 @@ function handleStudioAction(roomId, data) {
   const room = getRoom(roomId);
   const studioState = room.studioState;
   const action = String(data.action || '').trim();
+
+  if (action === 'REVOKE_ROOM') {
+    disconnectTikTok(room.id, true);
+    room.studioState = createInitialStudioState();
+    broadcastToRoom(room.id, { type: 'ROOM_REVOKED', reason: String(data.reason || 'revoked') });
+    return;
+  }
 
   if (action === 'SET_KOMAL_MODE' || action === 'UPDATE_KOMAL_MODE') {
     const mode = ['mode1', 'mode2', 'mode3'].includes(data.mode) ? data.mode : 'mode1';
