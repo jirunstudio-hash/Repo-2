@@ -15,6 +15,7 @@ if (!fs.existsSync(UPLOAD_DIR)) {
 
 const TikTokConn = ttlc.TikTokLiveConnection || ttlc.WebcastPushConnection;
 const GIFT_EVENT = ttlc.WebcastEvent?.GIFT || 'gift';
+const ROOM_USER_EVENT = ttlc.WebcastEvent?.ROOM_USER || 'roomUser';
 const DISCONNECT_EVENT = ttlc.ControlEvent?.DISCONNECTED || 'disconnected';
 const ERROR_EVENT = ttlc.ControlEvent?.ERROR || 'error';
 
@@ -75,6 +76,9 @@ function getRoom(rawRoomId) {
         connected: false,
         connecting: false,
         username: '',
+        displayName: '',
+        avatar: '',
+        viewerCount: 0,
         error: ''
       },
       activeTikTokConn: null,
@@ -170,7 +174,8 @@ const server = http.createServer(async (req, res) => {
       room: room.id,
       connected: room.liveStatus.connected,
       connecting: room.liveStatus.connecting,
-      username: room.liveStatus.username
+      username: room.liveStatus.username,
+      viewerCount: room.liveStatus.viewerCount
     });
     return;
   }
@@ -182,9 +187,10 @@ const server = http.createServer(async (req, res) => {
         statusMap[id] = {
           isLive: Boolean(room.liveStatus.connected),
           connecting: Boolean(room.liveStatus.connecting),
-          displayName: room.liveStatus.username || '',
+          displayName: room.liveStatus.displayName || room.liveStatus.username || '',
           handle: room.liveStatus.username ? '@' + room.liveStatus.username : '',
-          avatar: ''
+          avatar: room.liveStatus.avatar || '',
+          viewerCount: Number(room.liveStatus.viewerCount || 0)
         };
       }
     }
@@ -487,7 +493,15 @@ async function disconnectTikTok(roomId, silent = false) {
     room.activeTikTokConn = null;
   }
   if (!silent) {
-    room.liveStatus = { connected: false, connecting: false, username: '', error: '' };
+    room.liveStatus = {
+      connected: false,
+      connecting: false,
+      username: '',
+      displayName: '',
+      avatar: '',
+      viewerCount: 0,
+      error: ''
+    };
     broadcastStatus(room);
   }
 }
@@ -523,7 +537,15 @@ async function connectTikTok(roomId, rawUsername) {
   const room = getRoom(roomId);
   const username = String(rawUsername || '').trim().replace(/^@/, '').split(/[/?#]/)[0];
   if (!/^[a-zA-Z0-9._]{2,30}$/.test(username)) {
-    room.liveStatus = { connected: false, connecting: false, username: '', error: 'Username TikTok tidak valid' };
+    room.liveStatus = {
+      connected: false,
+      connecting: false,
+      username: '',
+      displayName: '',
+      avatar: '',
+      viewerCount: 0,
+      error: 'Username TikTok tidak valid'
+    };
     broadcastStatus(room);
     return;
   }
@@ -531,7 +553,15 @@ async function connectTikTok(roomId, rawUsername) {
   await disconnectTikTok(room.id, true);
   const myGen = ++room.tikTokConnGen;
 
-  room.liveStatus = { connected: false, connecting: true, username, error: '' };
+  room.liveStatus = {
+    connected: false,
+    connecting: true,
+    username,
+    displayName: username,
+    avatar: '',
+    viewerCount: 0,
+    error: ''
+  };
   broadcastStatus(room);
 
   try {
@@ -543,6 +573,14 @@ async function connectTikTok(roomId, rawUsername) {
 
     const conn = new TikTokConn(username, options);
     room.activeTikTokConn = conn;
+
+    conn.on(ROOM_USER_EVENT, ev => {
+      if (myGen !== room.tikTokConnGen) return;
+      const vc = Number(ev?.viewerCount ?? ev?.total);
+      if (Number.isFinite(vc) && vc >= 0) {
+        room.liveStatus.viewerCount = vc;
+      }
+    });
 
     conn.on(GIFT_EVENT, ev => {
       if (myGen !== room.tikTokConnGen) return;
@@ -581,7 +619,15 @@ async function connectTikTok(roomId, rawUsername) {
 
     conn.on(DISCONNECT_EVENT, () => {
       if (myGen !== room.tikTokConnGen) return;
-      room.liveStatus = { connected: false, connecting: false, username: '', error: 'Koneksi LIVE terputus dari TikTok' };
+      room.liveStatus = {
+        connected: false,
+        connecting: false,
+        username: '',
+        displayName: '',
+        avatar: '',
+        viewerCount: 0,
+        error: 'Koneksi LIVE terputus dari TikTok'
+      };
       broadcastStatus(room);
     });
 
@@ -590,13 +636,56 @@ async function connectTikTok(roomId, rawUsername) {
       console.error(`[Room ${room.id}] TikTok LIVE error:`, err?.message || err);
     });
 
-    await conn.connect();
+    const state = await conn.connect();
     if (myGen !== room.tikTokConnGen) {
       try { await conn.disconnect(); } catch {}
       return;
     }
 
-    room.liveStatus = { connected: true, connecting: false, username, error: '' };
+    const info = state?.roomInfo || conn?.roomInfo || {};
+    const owner = info?.owner || info?.data?.owner || {};
+    let displayName = String(owner?.nickname || info?.title || username).trim();
+    let avatar = String(
+      owner?.avatar_large?.url_list?.[0] ||
+      owner?.avatar_medium?.url_list?.[0] ||
+      owner?.avatar_thumb?.url_list?.[0] ||
+      owner?.avatarLarge?.urlList?.[0] ||
+      owner?.avatarMedium?.urlList?.[0] ||
+      owner?.avatarThumb?.urlList?.[0] ||
+      owner?.profilePicture?.url?.[0] ||
+      ''
+    ).trim();
+    const initialViewers = Number(info?.user_count ?? info?.data?.user_count ?? 0);
+
+    if (!avatar || !displayName || displayName === username) {
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 2000);
+        const r = await fetch('https://www.tikwm.com/api/user/info/', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+          body: 'unique_id=' + encodeURIComponent(username),
+          signal: ctrl.signal
+        });
+        clearTimeout(t);
+        if (r.ok) {
+          const j = await r.json();
+          const u = j?.data?.user || j?.data?.userInfo?.user || {};
+          if (!avatar) avatar = String(u.avatarLarger || u.avatarMedium || u.avatarThumb || '');
+          if (!displayName || displayName === username) displayName = String(u.nickname || displayName || username);
+        }
+      } catch {}
+    }
+
+    room.liveStatus = {
+      connected: true,
+      connecting: false,
+      username,
+      displayName: displayName || username,
+      avatar,
+      viewerCount: Number.isFinite(initialViewers) ? initialViewers : 0,
+      error: ''
+    };
     broadcastStatus(room);
     console.log(`[Room ${room.id}] Terhubung ke TikTok LIVE: @${username}`);
   } catch (err) {
@@ -606,6 +695,9 @@ async function connectTikTok(roomId, rawUsername) {
       connected: false,
       connecting: false,
       username,
+      displayName: '',
+      avatar: '',
+      viewerCount: 0,
       error: err?.message || 'Gagal terhubung ke TikTok LIVE (pastikan akun sedang LIVE)'
     };
     broadcastStatus(room);
