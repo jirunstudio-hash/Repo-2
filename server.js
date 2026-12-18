@@ -416,7 +416,7 @@ function handleStudioAction(roomId, data) {
     studioState.slotOrder = studioState.slotOrder.filter(x => x !== n);
     studioState.slotOrder.push(n);
 
-    if (action === 'UPDATE_SLOT') {
+    if (action === 'UPDATE_SLOT' || action === 'AUTO_REGISTER_SLOT') {
       broadcastToRoom(room.id, { type: 'STUDIO_EVENT', event: { type: 'UPDATE_SLOT', ...slotObj } });
     }
     return;
