@@ -1,6 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import * as ttlc from 'tiktok-live-connector';
 
@@ -8,6 +9,7 @@ const PORT = Number(process.env.PORT || 8081);
 const EULER_API_KEY = String(process.env.EULER_API_KEY || '').trim();
 const UPLOAD_DIR = path.resolve(process.cwd(), 'uploads');
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const STREAM_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 if (!fs.existsSync(UPLOAD_DIR)) {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -83,6 +85,8 @@ function getRoom(rawRoomId) {
         displayName: '',
         avatar: '',
         viewerCount: 0,
+        hlsUrl: '',
+        flvUrl: '',
         error: ''
       },
       activeTikTokConn: null,
@@ -150,6 +154,134 @@ function readRawBody(req, maxBytes = MAX_UPLOAD_BYTES) {
   });
 }
 
+function extractStreamUrls(info) {
+  const su = info?.stream_url || info?.data?.stream_url || {};
+  let hlsUrl = String(su.hls_pull_url || '').trim();
+  const flvMap = su.flv_pull_url || {};
+  let flvUrl = String(
+    flvMap.SD1 || flvMap.SD2 || flvMap.HD1 || flvMap.FULL_HD1 || su.rtmp_pull_url || ''
+  ).trim();
+
+  if (!hlsUrl && su.hls_pull_url_map && typeof su.hls_pull_url_map === 'object') {
+    hlsUrl = String(
+      su.hls_pull_url_map.SD1 || su.hls_pull_url_map.HD1 || Object.values(su.hls_pull_url_map)[0] || ''
+    ).trim();
+  }
+
+  try {
+    const rawSdk = su?.live_core_sdk_data?.pull_data?.stream_data;
+    if (typeof rawSdk === 'string' && rawSdk.trim()) {
+      const parsed = JSON.parse(rawSdk);
+      const d = parsed?.data || {};
+      const pick = d.sd?.main || d.ld?.main || d.hd?.main || d.origin?.main || {};
+      if (!hlsUrl && pick.hls) hlsUrl = String(pick.hls).trim();
+      if (!flvUrl && pick.flv) flvUrl = String(pick.flv).trim();
+    }
+  } catch {}
+
+  return { hlsUrl, flvUrl };
+}
+
+function isAllowedStreamUrl(targetUrl, room) {
+  try {
+    const u = new URL(targetUrl);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    const h = u.hostname.toLowerCase();
+    for (const known of [room?.liveStatus?.hlsUrl, room?.liveStatus?.flvUrl]) {
+      if (!known) continue;
+      try {
+        if (new URL(known).hostname.toLowerCase() === h) return true;
+      } catch {}
+    }
+    return /(?:^|\.)(tiktokcdn|tiktokcdn-us|tiktokcdn-eu|tiktokcdn-in|tiktokv|tiktok|byteoversea|ibytedtos|ibyteimg|muscdn|ttlivecdn|bytefcdn|akamaized)\.(com|net)$/i.test(h);
+  } catch {
+    return false;
+  }
+}
+
+function rewriteHlsPlaylist(text, baseUrl, roomId) {
+  return String(text || '').split(/\r?\n/).map(line => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    if (trimmed.startsWith('#')) {
+      return line.replace(/URI="([^"]+)"/g, (_, uri) => {
+        try {
+          const abs = new URL(uri, baseUrl).href;
+          return `URI="/api/hls-proxy?room=${encodeURIComponent(roomId)}&url=${encodeURIComponent(abs)}"`;
+        } catch {
+          return `URI="${uri}"`;
+        }
+      });
+    }
+    try {
+      const abs = new URL(trimmed, baseUrl).href;
+      return `/api/hls-proxy?room=${encodeURIComponent(roomId)}&url=${encodeURIComponent(abs)}`;
+    } catch {
+      return line;
+    }
+  }).join('\n');
+}
+
+async function proxyStreamRequest(req, res, targetUrl, room, isManifest = false) {
+  if (!targetUrl || !isAllowedStreamUrl(targetUrl, room)) {
+    sendJson(res, 404, { ok: false, error: 'Stream tidak tersedia atau tidak valid' });
+    return;
+  }
+
+  const ac = new AbortController();
+  req.on('close', () => ac.abort());
+
+  try {
+    const upstream = await fetch(targetUrl, {
+      headers: {
+        'User-Agent': STREAM_UA,
+        'Referer': 'https://www.tiktok.com/'
+      },
+      redirect: 'follow',
+      signal: ac.signal
+    });
+
+    if (!upstream.ok || !upstream.body) {
+      res.writeHead(upstream.status || 502);
+      res.end('Upstream stream error');
+      return;
+    }
+
+    const finalUrl = upstream.url || targetUrl;
+    const contentType = String(upstream.headers.get('content-type') || 'application/octet-stream');
+    const looksLikeM3u8 = isManifest || /\.m3u8(\?|$)/i.test(finalUrl) || /mpegurl/i.test(contentType);
+
+    if (looksLikeM3u8) {
+      const text = await upstream.text();
+      const rewritten = rewriteHlsPlaylist(text, finalUrl, room.id);
+      setCorsHeaders(res);
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+        'Cache-Control': 'no-store'
+      });
+      res.end(rewritten);
+      return;
+    }
+
+    setCorsHeaders(res);
+    res.writeHead(200, {
+      'Content-Type': contentType,
+      'Cache-Control': 'no-store'
+    });
+    const nodeStream = Readable.fromWeb(upstream.body);
+    nodeStream.on('error', () => {
+      if (!res.writableEnded) res.end();
+    });
+    nodeStream.pipe(res);
+  } catch (err) {
+    if (err?.name === 'AbortError') return;
+    if (!res.headersSent) {
+      res.writeHead(502);
+      res.end('Stream proxy gagal');
+    }
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   setCorsHeaders(res);
 
@@ -160,11 +292,12 @@ const server = http.createServer(async (req, res) => {
   }
 
   let pathname = '/';
+  let parsedUrl = null;
   let queryRoom = '';
   try {
-    const parsed = new URL(req.url || '/', 'http://localhost');
-    pathname = parsed.pathname;
-    queryRoom = parsed.searchParams.get('room') || '';
+    parsedUrl = new URL(req.url || '/', 'http://localhost');
+    pathname = parsedUrl.pathname;
+    queryRoom = parsedUrl.searchParams.get('room') || '';
   } catch {
     pathname = '/';
   }
@@ -195,11 +328,32 @@ const server = http.createServer(async (req, res) => {
           displayName: room.liveStatus.displayName || room.liveStatus.username || '',
           handle: room.liveStatus.username ? '@' + room.liveStatus.username : '',
           avatar: room.liveStatus.avatar || '',
-          viewerCount: Number(room.liveStatus.viewerCount || 0)
+          viewerCount: Number(room.liveStatus.viewerCount || 0),
+          hasHls: Boolean(room.liveStatus.hlsUrl),
+          hasFlv: Boolean(room.liveStatus.flvUrl)
         };
       }
     }
     sendJson(res, 200, { ok: true, rooms: statusMap });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/live-hls') {
+    const room = getRoom(queryRoom);
+    await proxyStreamRequest(req, res, room.liveStatus.hlsUrl, room, true);
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/hls-proxy') {
+    const room = getRoom(queryRoom);
+    const targetUrl = parsedUrl?.searchParams.get('url') || '';
+    await proxyStreamRequest(req, res, targetUrl, room, false);
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/live-flv') {
+    const room = getRoom(queryRoom);
+    await proxyStreamRequest(req, res, room.liveStatus.flvUrl, room, false);
     return;
   }
 
@@ -340,8 +494,20 @@ function broadcastToRoom(roomId, obj) {
   }
 }
 
+function publicLiveStatus(ls) {
+  return {
+    connected: ls.connected,
+    connecting: ls.connecting,
+    username: ls.username,
+    displayName: ls.displayName,
+    avatar: ls.avatar,
+    viewerCount: ls.viewerCount,
+    error: ls.error
+  };
+}
+
 function broadcastStatus(room) {
-  broadcastToRoom(room.id, { type: 'status', ...room.liveStatus });
+  broadcastToRoom(room.id, { type: 'status', ...publicLiveStatus(room.liveStatus) });
 }
 
 function handleStudioAction(roomId, data) {
@@ -505,6 +671,8 @@ async function disconnectTikTok(roomId, silent = false) {
       displayName: '',
       avatar: '',
       viewerCount: 0,
+      hlsUrl: '',
+      flvUrl: '',
       error: ''
     };
     broadcastStatus(room);
@@ -549,6 +717,8 @@ async function connectTikTok(roomId, rawUsername) {
       displayName: '',
       avatar: '',
       viewerCount: 0,
+      hlsUrl: '',
+      flvUrl: '',
       error: 'Username TikTok tidak valid'
     };
     broadcastStatus(room);
@@ -570,6 +740,8 @@ async function connectTikTok(roomId, rawUsername) {
     displayName: username,
     avatar: '',
     viewerCount: 0,
+    hlsUrl: '',
+    flvUrl: '',
     error: ''
   };
   broadcastStatus(room);
@@ -637,6 +809,8 @@ async function connectTikTok(roomId, rawUsername) {
         displayName: '',
         avatar: '',
         viewerCount: 0,
+        hlsUrl: '',
+        flvUrl: '',
         error: 'Koneksi LIVE terputus dari TikTok'
       };
       broadcastStatus(room);
@@ -655,6 +829,7 @@ async function connectTikTok(roomId, rawUsername) {
 
     const info = state?.roomInfo || conn?.roomInfo || {};
     const owner = info?.owner || info?.data?.owner || {};
+    const { hlsUrl, flvUrl } = extractStreamUrls(info);
     let displayName = String(owner?.nickname || info?.title || username).trim();
     let avatar = String(
       owner?.avatar_large?.url_list?.[0] ||
@@ -695,10 +870,12 @@ async function connectTikTok(roomId, rawUsername) {
       displayName: displayName || username,
       avatar,
       viewerCount: Number.isFinite(initialViewers) ? initialViewers : 0,
+      hlsUrl,
+      flvUrl,
       error: ''
     };
     broadcastStatus(room);
-    console.log(`[Room ${room.id}] Terhubung ke TikTok LIVE: @${username}`);
+    console.log(`[Room ${room.id}] Terhubung ke TikTok LIVE: @${username} (HLS:${Boolean(hlsUrl)}, FLV:${Boolean(flvUrl)})`);
   } catch (err) {
     if (myGen !== room.tikTokConnGen) return;
     room.activeTikTokConn = null;
@@ -709,6 +886,8 @@ async function connectTikTok(roomId, rawUsername) {
       displayName: '',
       avatar: '',
       viewerCount: 0,
+      hlsUrl: '',
+      flvUrl: '',
       error: err?.message || 'Gagal terhubung ke TikTok LIVE (pastikan akun sedang LIVE)'
     };
     broadcastStatus(room);
@@ -730,7 +909,7 @@ wss.on('connection', (ws, req) => {
 
   const room = getRoom(ws.roomId);
   try {
-    ws.send(JSON.stringify({ type: 'status', ...room.liveStatus }));
+    ws.send(JSON.stringify({ type: 'status', ...publicLiveStatus(room.liveStatus) }));
     ws.send(JSON.stringify({ type: 'STUDIO_SYNC', state: room.studioState }));
   } catch {}
 
@@ -745,7 +924,7 @@ wss.on('connection', (ws, req) => {
       ws.roomId = sanitizeRoomId(data.room || data.roomId);
       const nextRoom = getRoom(ws.roomId);
       try {
-        ws.send(JSON.stringify({ type: 'status', ...nextRoom.liveStatus }));
+        ws.send(JSON.stringify({ type: 'status', ...publicLiveStatus(nextRoom.liveStatus) }));
         ws.send(JSON.stringify({ type: 'STUDIO_SYNC', state: nextRoom.studioState }));
       } catch {}
       return;
