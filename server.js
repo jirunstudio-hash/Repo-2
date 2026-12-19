@@ -26,6 +26,7 @@ if (EULER_API_KEY && ttlc.SignConfig) {
 }
 
 const rooms = new Map();
+let adminPushTimer = null;
 
 function sanitizeRoomId(raw) {
   let decoded = '';
@@ -257,7 +258,8 @@ async function proxyStreamRequest(req, res, targetUrl, room, isManifest = false)
       setCorsHeaders(res);
       res.writeHead(200, {
         'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-        'Cache-Control': 'no-store'
+        'Cache-Control': 'no-store',
+        'X-Accel-Buffering': 'no'
       });
       res.end(rewritten);
       return;
@@ -266,8 +268,10 @@ async function proxyStreamRequest(req, res, targetUrl, room, isManifest = false)
     setCorsHeaders(res);
     res.writeHead(200, {
       'Content-Type': contentType,
-      'Cache-Control': 'no-store'
+      'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no'
     });
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
     const nodeStream = Readable.fromWeb(upstream.body);
     nodeStream.on('error', () => {
       if (!res.writableEnded) res.end();
@@ -280,6 +284,25 @@ async function proxyStreamRequest(req, res, targetUrl, room, isManifest = false)
       res.end('Stream proxy gagal');
     }
   }
+}
+
+function buildRoomsStatusMap() {
+  const statusMap = {};
+  for (const [id, room] of rooms.entries()) {
+    if (room.liveStatus.connected || room.liveStatus.connecting) {
+      statusMap[id] = {
+        isLive: Boolean(room.liveStatus.connected),
+        connecting: Boolean(room.liveStatus.connecting),
+        displayName: room.liveStatus.displayName || room.liveStatus.username || '',
+        handle: room.liveStatus.username ? '@' + room.liveStatus.username : '',
+        avatar: room.liveStatus.avatar || '',
+        viewerCount: Number(room.liveStatus.viewerCount || 0),
+        hasHls: Boolean(room.liveStatus.hlsUrl),
+        hasFlv: Boolean(room.liveStatus.flvUrl)
+      };
+    }
+  }
+  return statusMap;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -319,22 +342,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && pathname === '/api/rooms-status') {
-    const statusMap = {};
-    for (const [id, room] of rooms.entries()) {
-      if (room.liveStatus.connected || room.liveStatus.connecting) {
-        statusMap[id] = {
-          isLive: Boolean(room.liveStatus.connected),
-          connecting: Boolean(room.liveStatus.connecting),
-          displayName: room.liveStatus.displayName || room.liveStatus.username || '',
-          handle: room.liveStatus.username ? '@' + room.liveStatus.username : '',
-          avatar: room.liveStatus.avatar || '',
-          viewerCount: Number(room.liveStatus.viewerCount || 0),
-          hasHls: Boolean(room.liveStatus.hlsUrl),
-          hasFlv: Boolean(room.liveStatus.flvUrl)
-        };
-      }
-    }
-    sendJson(res, 200, { ok: true, rooms: statusMap });
+    sendJson(res, 200, { ok: true, rooms: buildRoomsStatusMap() });
     return;
   }
 
@@ -486,11 +494,35 @@ function broadcastToRoom(roomId, obj) {
   const id = sanitizeRoomId(roomId);
   const msg = JSON.stringify(obj);
   for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN && client.roomId === id) {
+    if (client.readyState === WebSocket.OPEN && !client.isAdmin && client.roomId === id) {
       try {
         client.send(msg);
       } catch {}
     }
+  }
+}
+
+function broadcastAdminRooms(immediate = true) {
+  const sendNow = () => {
+    adminPushTimer = null;
+    const msg = JSON.stringify({ type: 'ROOMS_STATUS', rooms: buildRoomsStatusMap() });
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN && client.isAdmin) {
+        try {
+          client.send(msg);
+        } catch {}
+      }
+    }
+  };
+
+  if (immediate) {
+    if (adminPushTimer) {
+      clearTimeout(adminPushTimer);
+      adminPushTimer = null;
+    }
+    sendNow();
+  } else if (!adminPushTimer) {
+    adminPushTimer = setTimeout(sendNow, 400);
   }
 }
 
@@ -508,6 +540,7 @@ function publicLiveStatus(ls) {
 
 function broadcastStatus(room) {
   broadcastToRoom(room.id, { type: 'status', ...publicLiveStatus(room.liveStatus) });
+  broadcastAdminRooms(true);
 }
 
 function handleStudioAction(roomId, data) {
@@ -520,6 +553,7 @@ function handleStudioAction(roomId, data) {
     disconnectTikTok(room.id, true);
     room.studioState = createInitialStudioState();
     broadcastToRoom(room.id, { type: 'ROOM_REVOKED', reason: String(data.reason || 'revoked') });
+    broadcastAdminRooms(true);
     return;
   }
 
@@ -760,8 +794,9 @@ async function connectTikTok(roomId, rawUsername) {
     conn.on(ROOM_USER_EVENT, ev => {
       if (myGen !== room.tikTokConnGen) return;
       const vc = Number(ev?.viewerCount ?? ev?.total);
-      if (Number.isFinite(vc) && vc >= 0) {
+      if (Number.isFinite(vc) && vc >= 0 && room.liveStatus.viewerCount !== vc) {
         room.liveStatus.viewerCount = vc;
+        broadcastAdminRooms(false);
       }
     });
 
@@ -897,9 +932,13 @@ async function connectTikTok(roomId, rawUsername) {
 
 wss.on('connection', (ws, req) => {
   let reqRoom = '';
+  let reqRole = '';
   try {
-    reqRoom = new URL(req.url || '/', 'http://localhost').searchParams.get('room') || '';
+    const u = new URL(req.url || '/', 'http://localhost');
+    reqRoom = u.searchParams.get('room') || '';
+    reqRole = u.searchParams.get('role') || '';
   } catch {}
+  ws.isAdmin = reqRole === 'admin';
   ws.roomId = sanitizeRoomId(reqRoom);
   ws.isAlive = true;
 
@@ -907,11 +946,17 @@ wss.on('connection', (ws, req) => {
     ws.isAlive = true;
   });
 
-  const room = getRoom(ws.roomId);
-  try {
-    ws.send(JSON.stringify({ type: 'status', ...publicLiveStatus(room.liveStatus) }));
-    ws.send(JSON.stringify({ type: 'STUDIO_SYNC', state: room.studioState }));
-  } catch {}
+  if (ws.isAdmin) {
+    try {
+      ws.send(JSON.stringify({ type: 'ROOMS_STATUS', rooms: buildRoomsStatusMap() }));
+    } catch {}
+  } else {
+    const room = getRoom(ws.roomId);
+    try {
+      ws.send(JSON.stringify({ type: 'status', ...publicLiveStatus(room.liveStatus) }));
+      ws.send(JSON.stringify({ type: 'STUDIO_SYNC', state: room.studioState }));
+    } catch {}
+  }
 
   ws.on('message', raw => {
     let data;
@@ -920,7 +965,15 @@ wss.on('connection', (ws, req) => {
     } catch {
       return;
     }
+    if (data.type === 'JOIN_ADMIN') {
+      ws.isAdmin = true;
+      try {
+        ws.send(JSON.stringify({ type: 'ROOMS_STATUS', rooms: buildRoomsStatusMap() }));
+      } catch {}
+      return;
+    }
     if (data.type === 'JOIN_ROOM') {
+      ws.isAdmin = false;
       ws.roomId = sanitizeRoomId(data.room || data.roomId);
       const nextRoom = getRoom(ws.roomId);
       try {
@@ -951,7 +1004,10 @@ const keepAliveTimer = setInterval(() => {
   }
 }, 25000);
 
-wss.on('close', () => clearInterval(keepAliveTimer));
+wss.on('close', () => {
+  clearInterval(keepAliveTimer);
+  if (adminPushTimer) clearTimeout(adminPushTimer);
+});
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`JIRUN KOMAL Backend (Multi-Room) berjalan di port ${PORT} (API Key: ${EULER_API_KEY ? 'AKTIF' : 'TIDAK ADA'})`);
