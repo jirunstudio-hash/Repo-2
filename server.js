@@ -369,7 +369,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const payload = await readJsonBody(req);
       const roomId = sanitizeRoomId(queryRoom || payload.room || payload.roomId);
-      handleStudioAction(roomId, payload);
+      await handleStudioAction(roomId, payload);
       sendJson(res, 200, { ok: true, room: roomId });
     } catch (err) {
       sendJson(res, 400, { ok: false, error: err.message });
@@ -543,14 +543,20 @@ function broadcastStatus(room) {
   broadcastAdminRooms(true);
 }
 
-function handleStudioAction(roomId, data) {
+async function handleStudioAction(roomId, data) {
   if (!data || typeof data !== 'object') return;
   const room = getRoom(roomId);
   const studioState = room.studioState;
   const action = String(data.action || '').trim();
 
+  if (action === 'DISCONNECT_LIVE') {
+    const reason = String(data.reason || 'LIVE diputuskan oleh Admin.');
+    await disconnectTikTok(room.id, false, reason);
+    return;
+  }
+
   if (action === 'REVOKE_ROOM') {
-    disconnectTikTok(room.id, true);
+    await disconnectTikTok(room.id, true);
     room.studioState = createInitialStudioState();
     broadcastToRoom(room.id, { type: 'ROOM_REVOKED', reason: String(data.reason || 'revoked') });
     broadcastAdminRooms(true);
@@ -687,7 +693,7 @@ function handleStudioAction(roomId, data) {
   }
 }
 
-async function disconnectTikTok(roomId, silent = false) {
+async function disconnectTikTok(roomId, silent = false, errorMsg = '') {
   const room = getRoom(roomId);
   room.tikTokConnGen++;
   room.streakTracker.clear();
@@ -707,7 +713,7 @@ async function disconnectTikTok(roomId, silent = false) {
       viewerCount: 0,
       hlsUrl: '',
       flvUrl: '',
-      error: ''
+      error: errorMsg
     };
     broadcastStatus(room);
   }
@@ -986,9 +992,9 @@ wss.on('connection', (ws, req) => {
     if (data.type === 'setTikTokUsername') {
       connectTikTok(targetRoomId, data.username);
     } else if (data.type === 'disconnectTikTok') {
-      disconnectTikTok(targetRoomId, false);
+      disconnectTikTok(targetRoomId, false, data.reason ? String(data.reason) : '');
     } else if (data.type === 'STUDIO_ACTION') {
-      handleStudioAction(targetRoomId, data);
+      handleStudioAction(targetRoomId, data).catch(() => {});
     }
   });
 });
