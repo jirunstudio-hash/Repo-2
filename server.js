@@ -100,59 +100,6 @@ function getRoom(rawRoomId) {
   return room;
 }
 
-function getClientIp(req) {
-  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  const raw = xff || String(req.socket?.remoteAddress || '');
-  return raw.replace(/^::ffff:/i, '').trim();
-}
-
-async function lookupIpLocation(ip) {
-  if (!ip || /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1|localhost)/i.test(ip)) {
-    return null;
-  }
-  try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 3000);
-    const r = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, { signal: ctrl.signal });
-    clearTimeout(t);
-    if (r.ok) {
-      const d = await r.json();
-      if (d && d.success !== false && Number.isFinite(Number(d.latitude)) && Number.isFinite(Number(d.longitude))) {
-        return {
-          lat: Number(d.latitude),
-          lng: Number(d.longitude),
-          city: String(d.city || ''),
-          region: String(d.region || ''),
-          isp: String(d.connection?.isp || d.connection?.org || ''),
-          accuracy: 5000,
-          source: 'ip'
-        };
-      }
-    }
-  } catch {}
-  try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 3000);
-    const r = await fetch(`http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,regionName,city,lat,lon,isp`, { signal: ctrl.signal });
-    clearTimeout(t);
-    if (r.ok) {
-      const d = await r.json();
-      if (d && d.status === 'success' && Number.isFinite(Number(d.lat)) && Number.isFinite(Number(d.lon))) {
-        return {
-          lat: Number(d.lat),
-          lng: Number(d.lon),
-          city: String(d.city || ''),
-          region: String(d.regionName || ''),
-          isp: String(d.isp || ''),
-          accuracy: 5000,
-          source: 'ip'
-        };
-      }
-    }
-  } catch {}
-  return null;
-}
-
 function saveMemberLocation(data) {
   if (!data || typeof data !== 'object') return null;
   const lat = Number(data.lat);
@@ -171,10 +118,6 @@ function saveMemberLocation(data) {
     lat: Number(lat.toFixed(6)),
     lng: Number(lng.toFixed(6)),
     accuracy,
-    source: data.source === 'ip' ? 'ip' : 'gps',
-    city: String(data.city || '').slice(0, 60),
-    region: String(data.region || '').slice(0, 60),
-    isp: String(data.isp || '').slice(0, 80),
     updatedAt: Date.now()
   };
   memberLocations.set(roomId, loc);
@@ -440,20 +383,13 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && pathname === '/api/member-location') {
     try {
       const payload = await readJsonBody(req, 64 * 1024);
-      let saved = saveMemberLocation(payload);
+      const saved = saveMemberLocation(payload);
       if (!saved) {
-        const ip = getClientIp(req);
-        const ipLoc = await lookupIpLocation(ip);
-        if (ipLoc) {
-          saved = saveMemberLocation({
-            username: payload.username,
-            roomId: payload.roomId || payload.room,
-            ...ipLoc
-          });
-        }
+        sendJson(res, 400, { ok: false, error: 'Koordinat lokasi tidak valid' });
+        return;
       }
-      if (saved) broadcastAdminRooms(true);
-      sendJson(res, 200, { ok: true, location: saved || null });
+      broadcastAdminRooms(true);
+      sendJson(res, 200, { ok: true, location: saved });
     } catch (err) {
       sendJson(res, 400, { ok: false, error: err.message });
     }
