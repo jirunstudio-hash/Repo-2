@@ -26,6 +26,7 @@ if (EULER_API_KEY && ttlc.SignConfig) {
 }
 
 const rooms = new Map();
+const memberLocations = new Map();
 let adminPushTimer = null;
 
 function sanitizeRoomId(raw) {
@@ -97,6 +98,38 @@ function getRoom(rawRoomId) {
     rooms.set(id, room);
   }
   return room;
+}
+
+function saveMemberLocation(data) {
+  if (!data || typeof data !== 'object') return null;
+  const lat = Number(data.lat);
+  const lng = Number(data.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return null;
+  }
+  const username = String(data.username || '').trim().toLowerCase().slice(0, 64);
+  const roomId = sanitizeRoomId(data.roomId || data.room || username);
+  if (!username && roomId === 'default') return null;
+
+  const accuracy = Math.max(0, Math.round(Number(data.accuracy) || 0));
+  const loc = {
+    roomId,
+    username,
+    lat: Number(lat.toFixed(6)),
+    lng: Number(lng.toFixed(6)),
+    accuracy,
+    updatedAt: Date.now()
+  };
+  memberLocations.set(roomId, loc);
+  return loc;
+}
+
+function buildLocationsMap() {
+  const out = {};
+  for (const [roomId, loc] of memberLocations.entries()) {
+    out[roomId] = loc;
+  }
+  return out;
 }
 
 function setCorsHeaders(res) {
@@ -332,6 +365,7 @@ const server = http.createServer(async (req, res) => {
       service: 'jirun-komal-live-backend',
       hasApiKey: Boolean(EULER_API_KEY),
       activeRooms: rooms.size,
+      trackedLocations: memberLocations.size,
       room: room.id,
       connected: room.liveStatus.connected,
       connecting: room.liveStatus.connecting,
@@ -342,7 +376,23 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && pathname === '/api/rooms-status') {
-    sendJson(res, 200, { ok: true, rooms: buildRoomsStatusMap() });
+    sendJson(res, 200, { ok: true, rooms: buildRoomsStatusMap(), locations: buildLocationsMap() });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/member-location') {
+    try {
+      const payload = await readJsonBody(req, 64 * 1024);
+      const saved = saveMemberLocation(payload);
+      if (!saved) {
+        sendJson(res, 400, { ok: false, error: 'Koordinat lokasi tidak valid' });
+        return;
+      }
+      broadcastAdminRooms(true);
+      sendJson(res, 200, { ok: true, location: saved });
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err.message });
+    }
     return;
   }
 
@@ -505,7 +555,11 @@ function broadcastToRoom(roomId, obj) {
 function broadcastAdminRooms(immediate = true) {
   const sendNow = () => {
     adminPushTimer = null;
-    const msg = JSON.stringify({ type: 'ROOMS_STATUS', rooms: buildRoomsStatusMap() });
+    const msg = JSON.stringify({
+      type: 'ROOMS_STATUS',
+      rooms: buildRoomsStatusMap(),
+      locations: buildLocationsMap()
+    });
     for (const client of wss.clients) {
       if (client.readyState === WebSocket.OPEN && client.isAdmin) {
         try {
@@ -954,7 +1008,11 @@ wss.on('connection', (ws, req) => {
 
   if (ws.isAdmin) {
     try {
-      ws.send(JSON.stringify({ type: 'ROOMS_STATUS', rooms: buildRoomsStatusMap() }));
+      ws.send(JSON.stringify({
+        type: 'ROOMS_STATUS',
+        rooms: buildRoomsStatusMap(),
+        locations: buildLocationsMap()
+      }));
     } catch {}
   } else {
     const room = getRoom(ws.roomId);
@@ -974,8 +1032,16 @@ wss.on('connection', (ws, req) => {
     if (data.type === 'JOIN_ADMIN') {
       ws.isAdmin = true;
       try {
-        ws.send(JSON.stringify({ type: 'ROOMS_STATUS', rooms: buildRoomsStatusMap() }));
+        ws.send(JSON.stringify({
+          type: 'ROOMS_STATUS',
+          rooms: buildRoomsStatusMap(),
+          locations: buildLocationsMap()
+        }));
       } catch {}
+      return;
+    }
+    if (data.type === 'MEMBER_LOCATION') {
+      if (saveMemberLocation(data)) broadcastAdminRooms(false);
       return;
     }
     if (data.type === 'JOIN_ROOM') {
