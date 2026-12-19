@@ -19,6 +19,10 @@ const ROOM_USER_EVENT = ttlc.WebcastEvent?.ROOM_USER || 'roomUser';
 const DISCONNECT_EVENT = ttlc.ControlEvent?.DISCONNECTED || 'disconnected';
 const ERROR_EVENT = ttlc.ControlEvent?.ERROR || 'error';
 
+if (EULER_API_KEY && ttlc.SignConfig) {
+  ttlc.SignConfig.apiKey = EULER_API_KEY;
+}
+
 const rooms = new Map();
 
 function sanitizeRoomId(raw) {
@@ -170,6 +174,7 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 200, {
       ok: true,
       service: 'jirun-komal-live-backend',
+      hasApiKey: Boolean(EULER_API_KEY),
       activeRooms: rooms.size,
       room: room.id,
       connected: room.liveStatus.connected,
@@ -550,6 +555,11 @@ async function connectTikTok(roomId, rawUsername) {
     return;
   }
 
+  if ((room.liveStatus.connected || room.liveStatus.connecting) && room.liveStatus.username.toLowerCase() === username.toLowerCase()) {
+    broadcastStatus(room);
+    return;
+  }
+
   await disconnectTikTok(room.id, true);
   const myGen = ++room.tikTokConnGen;
 
@@ -567,6 +577,7 @@ async function connectTikTok(roomId, rawUsername) {
   try {
     const options = { enableExtendedGiftInfo: true };
     if (EULER_API_KEY) {
+      options.apiKey = EULER_API_KEY;
       options.signApiKey = EULER_API_KEY;
       if (ttlc.SignConfig) ttlc.SignConfig.apiKey = EULER_API_KEY;
     }
@@ -764,5 +775,5 @@ const keepAliveTimer = setInterval(() => {
 wss.on('close', () => clearInterval(keepAliveTimer));
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`JIRUN KOMAL Backend (Multi-Room) berjalan di port ${PORT}`);
+  console.log(`JIRUN KOMAL Backend (Multi-Room) berjalan di port ${PORT} (API Key: ${EULER_API_KEY ? 'AKTIF' : 'TIDAK ADA'})`);
 });
