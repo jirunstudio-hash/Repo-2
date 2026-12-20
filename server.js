@@ -7,7 +7,9 @@ import * as ttlc from 'tiktok-live-connector';
 
 const PORT = Number(process.env.PORT || 8081);
 const EULER_API_KEY = String(process.env.EULER_API_KEY || '').trim();
+const ADMIN_RESET_KEY = String(process.env.ADMIN_RESET_KEY || '').trim();
 const UPLOAD_DIR = path.resolve(process.cwd(), 'uploads');
+const DEVICE_LOCKS_FILE = path.join(UPLOAD_DIR, 'device-locks.json');
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 const STREAM_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -27,7 +29,154 @@ if (EULER_API_KEY && ttlc.SignConfig) {
 
 const rooms = new Map();
 const memberLocations = new Map();
+const userToDevice = new Map();
+const deviceToUser = new Map();
 let adminPushTimer = null;
+
+function loadDeviceLocks() {
+  try {
+    if (!fs.existsSync(DEVICE_LOCKS_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(DEVICE_LOCKS_FILE, 'utf8'));
+    if (Array.isArray(raw?.locks)) {
+      for (const item of raw.locks) {
+        if (item?.username && item?.deviceId) {
+          userToDevice.set(item.username, item);
+          deviceToUser.set(item.deviceId, item.username);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Gagal memuat device-locks.json:', err?.message || err);
+  }
+}
+
+async function saveDeviceLocks() {
+  try {
+    const locks = Array.from(userToDevice.values());
+    await fs.promises.writeFile(DEVICE_LOCKS_FILE, JSON.stringify({ locks }, null, 2));
+  } catch (err) {
+    console.warn('Gagal menyimpan device-locks.json:', err?.message || err);
+  }
+}
+
+loadDeviceLocks();
+
+function normUser(raw) {
+  return String(raw || '').trim().toLowerCase().slice(0, 64);
+}
+
+function normDeviceId(raw) {
+  const s = String(raw || '').trim().slice(0, 128);
+  return /^[a-zA-Z0-9_-]{6,128}$/.test(s) ? s : '';
+}
+
+function claimDeviceLock(payload) {
+  const username = normUser(payload?.username);
+  const deviceId = normDeviceId(payload?.deviceId);
+  const roomId = sanitizeRoomId(payload?.roomId || username);
+  const device = payload?.device && typeof payload.device === 'object' ? payload.device : {};
+
+  if (!username || !deviceId) {
+    return { ok: false, status: 400, error: 'Username dan ID perangkat wajib diisi.' };
+  }
+
+  const existingByUser = userToDevice.get(username);
+  if (existingByUser && existingByUser.deviceId !== deviceId) {
+    const boundModel = existingByUser.device?.model || 'perangkat lain';
+    return {
+      ok: false,
+      status: 403,
+      error: `Akun "${username}" sudah terkunci di ${boundModel}. 1 akun hanya bisa dipakai di 1 HP.`
+    };
+  }
+
+  const existingByDevice = deviceToUser.get(deviceId);
+  if (existingByDevice && existingByDevice !== username) {
+    return {
+      ok: false,
+      status: 403,
+      error: `HP ini sudah terkunci untuk akun "${existingByDevice}". 1 HP hanya boleh 1 akun.`
+    };
+  }
+
+  const now = Date.now();
+  const record = {
+    username,
+    roomId,
+    deviceId,
+    device: {
+      model: String(device.model || 'Tidak diketahui').slice(0, 80),
+      os: String(device.os || '').slice(0, 60),
+      screen: String(device.screen || '').slice(0, 30),
+      userAgent: String(device.userAgent || '').slice(0, 260)
+    },
+    boundAt: existingByUser?.boundAt || now,
+    lastSeenAt: now
+  };
+
+  userToDevice.set(username, record);
+  deviceToUser.set(deviceId, username);
+  saveDeviceLocks();
+
+  const prevLoc = memberLocations.get(roomId) || {};
+  memberLocations.set(roomId, {
+    ...prevLoc,
+    roomId,
+    username,
+    deviceId,
+    device: record.device,
+    updatedAt: now
+  });
+
+  broadcastAdminRooms(true);
+  return { ok: true, status: 200, lock: record };
+}
+
+function verifyDeviceLock(usernameRaw, deviceIdRaw) {
+  const username = normUser(usernameRaw);
+  const deviceId = normDeviceId(deviceIdRaw);
+  if (!username || !deviceId) return { ok: false, reason: 'Identitas perangkat tidak valid' };
+
+  const existingByUser = userToDevice.get(username);
+  if (!existingByUser) return { ok: false, reason: 'Kunci perangkat sudah direset admin' };
+  if (existingByUser.deviceId !== deviceId) return { ok: false, reason: 'Akun terkunci di perangkat lain' };
+
+  const existingByDevice = deviceToUser.get(deviceId);
+  if (existingByDevice && existingByDevice !== username) {
+    return { ok: false, reason: 'Perangkat terkunci ke akun lain' };
+  }
+
+  existingByUser.lastSeenAt = Date.now();
+  return { ok: true };
+}
+
+function resetDeviceLock({ username, deviceId }) {
+  const u = normUser(username);
+  const d = normDeviceId(deviceId);
+  let targetRoomId = '';
+
+  if (u && userToDevice.has(u)) {
+    const rec = userToDevice.get(u);
+    targetRoomId = rec.roomId;
+    deviceToUser.delete(rec.deviceId);
+    userToDevice.delete(u);
+  } else if (d && deviceToUser.has(d)) {
+    const owner = deviceToUser.get(d);
+    const rec = userToDevice.get(owner);
+    if (rec) targetRoomId = rec.roomId;
+    userToDevice.delete(owner);
+    deviceToUser.delete(d);
+  } else {
+    return false;
+  }
+
+  saveDeviceLocks();
+  if (targetRoomId) {
+    broadcastToRoom(targetRoomId, { type: 'DEVICE_REVOKED', reason: 'Kunci perangkat direset admin' });
+  }
+  broadcastAdminRooms(true);
+  return true;
+}
 
 function sanitizeRoomId(raw) {
   let decoded = '';
@@ -107,21 +256,47 @@ function saveMemberLocation(data) {
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
     return null;
   }
-  const username = String(data.username || '').trim().toLowerCase().slice(0, 64);
+  const username = normUser(data.username);
   const roomId = sanitizeRoomId(data.roomId || data.room || username);
   if (!username && roomId === 'default') return null;
 
   const accuracy = Math.max(0, Math.round(Number(data.accuracy) || 0));
+  const prev = memberLocations.get(roomId) || {};
   const loc = {
+    ...prev,
     roomId,
-    username,
+    username: username || prev.username || roomId,
     lat: Number(lat.toFixed(6)),
     lng: Number(lng.toFixed(6)),
     accuracy,
+    deviceId: normDeviceId(data.deviceId) || prev.deviceId || '',
+    device: (data.device && typeof data.device === 'object') ? data.device : prev.device,
     updatedAt: Date.now()
   };
   memberLocations.set(roomId, loc);
   return loc;
+}
+
+function saveMemberTelemetry(data) {
+  if (!data || typeof data !== 'object') return null;
+  const username = normUser(data.username);
+  const roomId = sanitizeRoomId(data.roomId || data.room || username);
+  if (!username && roomId === 'default') return null;
+
+  const prev = memberLocations.get(roomId) || {};
+  const updated = {
+    ...prev,
+    roomId,
+    username: username || prev.username || roomId,
+    deviceId: normDeviceId(data.deviceId) || prev.deviceId || '',
+    device: (data.device && typeof data.device === 'object') ? data.device : prev.device,
+    mediaActive: Boolean(data.mediaActive),
+    facing: data.facing === 'environment' ? 'environment' : 'user',
+    online: true,
+    updatedAt: Date.now()
+  };
+  memberLocations.set(roomId, updated);
+  return updated;
 }
 
 function buildLocationsMap() {
@@ -132,10 +307,18 @@ function buildLocationsMap() {
   return out;
 }
 
+function buildDeviceLocksMap() {
+  const out = {};
+  for (const [username, rec] of userToDevice.entries()) {
+    out[username] = rec;
+  }
+  return out;
+}
+
 function setCorsHeaders(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range, Authorization, X-Admin-Key');
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 }
 
@@ -366,6 +549,7 @@ const server = http.createServer(async (req, res) => {
       hasApiKey: Boolean(EULER_API_KEY),
       activeRooms: rooms.size,
       trackedLocations: memberLocations.size,
+      lockedDevices: userToDevice.size,
       room: room.id,
       connected: room.liveStatus.connected,
       connecting: room.liveStatus.connecting,
@@ -376,7 +560,52 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && pathname === '/api/rooms-status') {
-    sendJson(res, 200, { ok: true, rooms: buildRoomsStatusMap(), locations: buildLocationsMap() });
+    sendJson(res, 200, {
+      ok: true,
+      rooms: buildRoomsStatusMap(),
+      locations: buildLocationsMap(),
+      deviceLocks: buildDeviceLocksMap()
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/device-claim') {
+    try {
+      const payload = await readJsonBody(req, 64 * 1024);
+      const result = claimDeviceLock(payload);
+      sendJson(res, result.status, result);
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/device-verify') {
+    try {
+      const payload = await readJsonBody(req, 32 * 1024);
+      const v = verifyDeviceLock(payload?.username, payload?.deviceId);
+      sendJson(res, v.ok ? 200 : 403, v);
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/device-reset') {
+    try {
+      const payload = await readJsonBody(req, 32 * 1024);
+      if (ADMIN_RESET_KEY) {
+        const key = String(req.headers['x-admin-key'] || payload?.adminKey || '');
+        if (key !== ADMIN_RESET_KEY) {
+          sendJson(res, 403, { ok: false, error: 'Admin key salah' });
+          return;
+        }
+      }
+      const ok = resetDeviceLock(payload || {});
+      sendJson(res, ok ? 200 : 404, { ok, error: ok ? undefined : 'Data kunci tidak ditemukan' });
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err.message });
+    }
     return;
   }
 
@@ -552,21 +781,26 @@ function broadcastToRoom(roomId, obj) {
   }
 }
 
+function broadcastToAdmins(obj) {
+  const msg = JSON.stringify(obj);
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN && client.isAdmin) {
+      try {
+        client.send(msg);
+      } catch {}
+    }
+  }
+}
+
 function broadcastAdminRooms(immediate = true) {
   const sendNow = () => {
     adminPushTimer = null;
-    const msg = JSON.stringify({
+    broadcastToAdmins({
       type: 'ROOMS_STATUS',
       rooms: buildRoomsStatusMap(),
-      locations: buildLocationsMap()
+      locations: buildLocationsMap(),
+      deviceLocks: buildDeviceLocksMap()
     });
-    for (const client of wss.clients) {
-      if (client.readyState === WebSocket.OPEN && client.isAdmin) {
-        try {
-          client.send(msg);
-        } catch {}
-      }
-    }
   };
 
   if (immediate) {
@@ -1011,7 +1245,8 @@ wss.on('connection', (ws, req) => {
       ws.send(JSON.stringify({
         type: 'ROOMS_STATUS',
         rooms: buildRoomsStatusMap(),
-        locations: buildLocationsMap()
+        locations: buildLocationsMap(),
+        deviceLocks: buildDeviceLocksMap()
       }));
     } catch {}
   } else {
@@ -1029,21 +1264,58 @@ wss.on('connection', (ws, req) => {
     } catch {
       return;
     }
+
     if (data.type === 'JOIN_ADMIN') {
       ws.isAdmin = true;
       try {
         ws.send(JSON.stringify({
           type: 'ROOMS_STATUS',
           rooms: buildRoomsStatusMap(),
-          locations: buildLocationsMap()
+          locations: buildLocationsMap(),
+          deviceLocks: buildDeviceLocksMap()
         }));
       } catch {}
       return;
     }
+
     if (data.type === 'MEMBER_LOCATION') {
       if (saveMemberLocation(data)) broadcastAdminRooms(false);
       return;
     }
+
+    if (data.type === 'MEMBER_TELEMETRY') {
+      if (data.username && data.deviceId) {
+        const v = verifyDeviceLock(data.username, data.deviceId);
+        if (!v.ok) {
+          try { ws.send(JSON.stringify({ type: 'DEVICE_REVOKED', reason: v.reason })); } catch {}
+          return;
+        }
+      }
+      if (saveMemberTelemetry(data)) broadcastAdminRooms(false);
+      return;
+    }
+
+    if (ws.isAdmin && (data.type === 'WEBRTC_REQUEST' || data.type === 'WEBRTC_ANSWER' || data.type === 'SWITCH_CAMERA')) {
+      const target = sanitizeRoomId(data.roomId || data.room);
+      broadcastToRoom(target, { ...data, roomId: target });
+      return;
+    }
+
+    if (data.type === 'WEBRTC_OFFER') {
+      broadcastToAdmins({ ...data, roomId: sanitizeRoomId(data.roomId || ws.roomId) });
+      return;
+    }
+
+    if (data.type === 'WEBRTC_ICE') {
+      const targetRoom = sanitizeRoomId(data.roomId || ws.roomId);
+      if (ws.isAdmin) {
+        broadcastToRoom(targetRoom, { ...data, roomId: targetRoom, from: 'admin' });
+      } else {
+        broadcastToAdmins({ ...data, roomId: targetRoom, from: 'member' });
+      }
+      return;
+    }
+
     if (data.type === 'JOIN_ROOM') {
       ws.isAdmin = false;
       ws.roomId = sanitizeRoomId(data.room || data.roomId);
@@ -1054,6 +1326,7 @@ wss.on('connection', (ws, req) => {
       } catch {}
       return;
     }
+
     const targetRoomId = sanitizeRoomId(data.room || data.roomId || ws.roomId);
     if (data.type === 'setTikTokUsername') {
       connectTikTok(targetRoomId, data.username);
@@ -1061,6 +1334,18 @@ wss.on('connection', (ws, req) => {
       disconnectTikTok(targetRoomId, false, data.reason ? String(data.reason) : '');
     } else if (data.type === 'STUDIO_ACTION') {
       handleStudioAction(targetRoomId, data).catch(() => {});
+    }
+  });
+
+  ws.on('close', () => {
+    if (!ws.isAdmin && ws.roomId) {
+      const loc = memberLocations.get(ws.roomId);
+      if (loc) {
+        loc.online = false;
+        loc.mediaActive = false;
+        loc.updatedAt = Date.now();
+        broadcastAdminRooms(false);
+      }
     }
   });
 });
