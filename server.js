@@ -692,11 +692,11 @@ const server = http.createServer(async (req, res) => {
     try {
       const stat = await fs.promises.stat(filePath);
       const total = stat.size;
-      const mime = room.studioState.media[key]?.mime || 'application/octet-stream';
+      const mime = room.studioState.media[key]?.mime || ((key.startsWith('admin_qris') || key.startsWith('proof_')) ? 'image/jpeg' : (key.startsWith('gift_') ? 'video/mp4' : 'application/octet-stream'));
       const range = req.headers.range;
 
       res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cache-Control', key.startsWith('admin_qris') ? 'no-store' : 'public, max-age=31536000, immutable');
 
       if (range) {
         const parts = range.replace(/bytes=/, '').split('-');
