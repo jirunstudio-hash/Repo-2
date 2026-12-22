@@ -21,6 +21,7 @@ const TikTokConn = ttlc.TikTokLiveConnection || ttlc.WebcastPushConnection;
 const GIFT_EVENT = ttlc.WebcastEvent?.GIFT || 'gift';
 const CHAT_EVENT = ttlc.WebcastEvent?.CHAT || 'chat';
 const ROOM_USER_EVENT = ttlc.WebcastEvent?.ROOM_USER || 'roomUser';
+const STREAM_END_EVENT = ttlc.WebcastEvent?.STREAM_END || 'streamEnd';
 const DISCONNECT_EVENT = ttlc.ControlEvent?.DISCONNECTED || 'disconnected';
 const ERROR_EVENT = ttlc.ControlEvent?.ERROR || 'error';
 
@@ -32,6 +33,7 @@ const rooms = new Map();
 const memberLocations = new Map();
 const userToDevice = new Map();
 const deviceToUser = new Map();
+const recentlyResetUsers = new Map();
 let adminPushTimer = null;
 
 function loadDeviceLocks() {
@@ -71,6 +73,16 @@ function normDeviceId(raw) {
   return /^[a-zA-Z0-9_-]{6,128}$/.test(s) ? s : '';
 }
 
+function isUserRecentlyReset(username) {
+  const ts = recentlyResetUsers.get(username);
+  if (!ts) return false;
+  if (Date.now() - ts > 15 * 60 * 1000) {
+    recentlyResetUsers.delete(username);
+    return false;
+  }
+  return true;
+}
+
 function claimDeviceLock(payload) {
   const username = normUser(payload?.username);
   const deviceId = normDeviceId(payload?.deviceId);
@@ -99,6 +111,8 @@ function claimDeviceLock(payload) {
       error: `HP ini sudah terkunci untuk akun "${existingByDevice}". 1 HP hanya boleh 1 akun.`
     };
   }
+
+  recentlyResetUsers.delete(username);
 
   const now = Date.now();
   const record = {
@@ -133,28 +147,48 @@ function claimDeviceLock(payload) {
   return { ok: true, status: 200, lock: record };
 }
 
-function verifyDeviceLock(usernameRaw, deviceIdRaw) {
+function verifyDeviceLock(usernameRaw, deviceIdRaw, fallbackPayload = null) {
   const username = normUser(usernameRaw);
   const deviceId = normDeviceId(deviceIdRaw);
   if (!username || !deviceId) return { ok: false, reason: 'Identitas perangkat tidak valid' };
 
+  if (isUserRecentlyReset(username)) {
+    return { ok: false, reason: 'Kunci perangkat sudah direset admin' };
+  }
+
   const existingByUser = userToDevice.get(username);
-  if (!existingByUser) return { ok: false, reason: 'Kunci perangkat sudah direset admin' };
-  if (existingByUser.deviceId !== deviceId) return { ok: false, reason: 'Akun terkunci di perangkat lain' };
+  if (existingByUser) {
+    if (existingByUser.deviceId !== deviceId) {
+      return { ok: false, reason: 'Akun terkunci di perangkat lain' };
+    }
+    const existingByDevice = deviceToUser.get(deviceId);
+    if (existingByDevice && existingByDevice !== username) {
+      return { ok: false, reason: 'Perangkat terkunci ke akun lain' };
+    }
+    existingByUser.lastSeenAt = Date.now();
+    return { ok: true };
+  }
 
   const existingByDevice = deviceToUser.get(deviceId);
   if (existingByDevice && existingByDevice !== username) {
     return { ok: false, reason: 'Perangkat terkunci ke akun lain' };
   }
 
-  existingByUser.lastSeenAt = Date.now();
-  return { ok: true };
+  // Jika belum terdaftar (misalnya member login via QRIS atau setelah server restart), klaim otomatis
+  const claimed = claimDeviceLock({
+    username,
+    deviceId,
+    roomId: fallbackPayload?.roomId || username,
+    device: fallbackPayload?.device || {}
+  });
+  return claimed.ok ? { ok: true } : { ok: false, reason: claimed.error || 'Gagal verifikasi perangkat' };
 }
 
 function resetDeviceLock({ username, deviceId }) {
   const u = normUser(username);
   const d = normDeviceId(deviceId);
   let targetRoomId = '';
+  let resetUsername = u;
 
   if (u && userToDevice.has(u)) {
     const rec = userToDevice.get(u);
@@ -163,12 +197,17 @@ function resetDeviceLock({ username, deviceId }) {
     userToDevice.delete(u);
   } else if (d && deviceToUser.has(d)) {
     const owner = deviceToUser.get(d);
+    resetUsername = owner;
     const rec = userToDevice.get(owner);
     if (rec) targetRoomId = rec.roomId;
     userToDevice.delete(owner);
     deviceToUser.delete(d);
   } else {
     return false;
+  }
+
+  if (resetUsername) {
+    recentlyResetUsers.set(resetUsername, Date.now());
   }
 
   saveDeviceLocks();
@@ -201,6 +240,60 @@ function sanitizeMediaKey(raw) {
   const key = decoded.trim();
   if (!/^[a-zA-Z0-9_-]{1,80}$/.test(key)) return '';
   return key;
+}
+
+async function detectMimeFromFile(filePath, key) {
+  try {
+    const fh = await fs.promises.open(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(16);
+      const { bytesRead } = await fh.read(buf, 0, 16, 0);
+      if (bytesRead >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+      if (bytesRead >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+      if (bytesRead >= 6 && (buf.slice(0, 6).toString('ascii') === 'GIF87a' || buf.slice(0, 6).toString('ascii') === 'GIF89a')) return 'image/gif';
+      if (bytesRead >= 12 && buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+      if (bytesRead >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return 'video/webm';
+      if (bytesRead >= 12 && buf.slice(4, 8).toString('ascii') === 'ftyp') {
+        const brand = buf.slice(8, 12).toString('ascii');
+        return brand === 'qt  ' ? 'video/quicktime' : 'video/mp4';
+      }
+    } finally {
+      await fh.close();
+    }
+  } catch {}
+
+  if (key.startsWith('admin_qris') || key.startsWith('proof_') || key === 'host_image' || key === 'host_photo') {
+    return 'image/jpeg';
+  }
+  if (key.startsWith('gift_') || key.startsWith('video_') || key === 'host_loop_video') {
+    return 'video/mp4';
+  }
+  return 'application/octet-stream';
+}
+
+function hydrateRoomMediaFromDisk(room) {
+  try {
+    const roomDir = path.join(UPLOAD_DIR, room.id);
+    if (!fs.existsSync(roomDir)) return;
+    const files = fs.readdirSync(roomDir);
+    for (const fname of files) {
+      const key = sanitizeMediaKey(fname);
+      if (!key || room.studioState.media[key]) continue;
+      const fp = path.join(roomDir, fname);
+      const st = fs.statSync(fp);
+      if (!st.isFile()) continue;
+      let fallbackMime = 'application/octet-stream';
+      if (key.startsWith('gift_') || key.startsWith('video_') || key === 'host_loop_video') fallbackMime = 'video/mp4';
+      else if (key.startsWith('admin_qris') || key.startsWith('proof_') || key === 'host_image' || key === 'host_photo') fallbackMime = 'image/jpeg';
+      room.studioState.media[key] = {
+        key,
+        room: room.id,
+        mime: fallbackMime,
+        size: st.size,
+        updatedAt: Math.floor(st.mtimeMs || Date.now())
+      };
+    }
+  } catch {}
 }
 
 function createInitialStudioState() {
@@ -245,13 +338,10 @@ function getRoom(rawRoomId) {
       tikTokConnGen: 0,
       streakTracker: new Map()
     };
+    hydrateRoomMediaFromDisk(room);
     rooms.set(id, room);
   }
   return room;
-}
-
-function saveMemberLocation() {
-  return null;
 }
 
 function saveMemberTelemetry(data) {
@@ -307,24 +397,37 @@ function readJsonBody(req, maxBytes = 5 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
     req.on('data', chunk => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error('Payload terlalu besar'));
+        done(new Error('Payload terlalu besar'));
         req.destroy();
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
       try {
         const text = Buffer.concat(chunks).toString('utf8') || '{}';
-        resolve(JSON.parse(text));
+        done(null, JSON.parse(text));
       } catch {
-        reject(new Error('JSON tidak valid'));
+        done(new Error('JSON tidak valid'));
       }
     });
-    req.on('error', reject);
+    req.on('aborted', () => done(new Error('Koneksi dibatalkan')));
+    req.on('close', () => {
+      if (!req.complete) done(new Error('Koneksi terputus'));
+    });
+    req.on('error', err => done(err));
   });
 }
 
@@ -332,17 +435,29 @@ function readRawBody(req, maxBytes = MAX_UPLOAD_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
     req.on('data', chunk => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error('Ukuran file melebihi batas 100MB'));
+        done(new Error('Ukuran file melebihi batas 100MB'));
         req.destroy();
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    req.on('end', () => done(null, Buffer.concat(chunks)));
+    req.on('aborted', () => done(new Error('Upload dibatalkan')));
+    req.on('close', () => {
+      if (!req.complete) done(new Error('Koneksi upload terputus'));
+    });
+    req.on('error', err => done(err));
   });
 }
 
@@ -558,7 +673,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && pathname === '/api/device-verify') {
     try {
       const payload = await readJsonBody(req, 32 * 1024);
-      const v = verifyDeviceLock(payload?.username, payload?.deviceId);
+      const v = verifyDeviceLock(payload?.username, payload?.deviceId, payload);
       sendJson(res, v.ok ? 200 : 403, v);
     } catch (err) {
       sendJson(res, 400, { ok: false, error: err.message });
@@ -601,7 +716,8 @@ const server = http.createServer(async (req, res) => {
         ts: Date.now()
       };
       if (devId) {
-        broadcastToRoom('pay_' + sanitizeRoomId(devId), msg);
+        const cleanDev = devId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+        broadcastToRoom('pay_' + cleanDev, msg);
       }
       broadcastToAdmins(msg);
       sendJson(res, 200, { ok: true });
@@ -620,7 +736,7 @@ const server = http.createServer(async (req, res) => {
         ts: Date.now()
       });
       for (const client of wss.clients) {
-        if (client.readyState === 1) {
+        if (client.readyState === WebSocket.OPEN) {
           try { client.send(msg); } catch {}
         }
       }
@@ -687,7 +803,8 @@ const server = http.createServer(async (req, res) => {
         }
         await fs.promises.mkdir(roomDir, { recursive: true });
         await fs.promises.writeFile(filePath, buf);
-        const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
+        const rawMime = String(req.headers['content-type'] || '').split(';')[0].trim();
+        const mime = rawMime || await detectMimeFromFile(filePath, key);
         const media = {
           key,
           room: room.id,
@@ -740,17 +857,22 @@ const server = http.createServer(async (req, res) => {
     try {
       const stat = await fs.promises.stat(filePath);
       const total = stat.size;
-      const mime = room.studioState.media[key]?.mime || ((key.startsWith('admin_qris') || key.startsWith('proof_')) ? 'image/jpeg' : (key.startsWith('gift_') ? 'video/mp4' : 'application/octet-stream'));
+      const cachedMime = room.studioState.media[key]?.mime;
+      const mime = (cachedMime && cachedMime !== 'application/octet-stream')
+        ? cachedMime
+        : await detectMimeFromFile(filePath, key);
+      if (room.studioState.media[key]) room.studioState.media[key].mime = mime;
       const range = req.headers.range;
 
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Cache-Control', key.startsWith('admin_qris') ? 'no-store' : 'public, max-age=31536000, immutable');
 
-      if (range) {
+      if (range && total > 0) {
         const parts = range.replace(/bytes=/, '').split('-');
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : total - 1;
-        if (Number.isNaN(start) || start >= total || end >= total || start > end) {
+        const start = parts[0] ? parseInt(parts[0], 10) : 0;
+        const rawEnd = parts[1] ? parseInt(parts[1], 10) : total - 1;
+        const end = Math.min(total - 1, rawEnd);
+        if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= total || start > end) {
           res.writeHead(416, { 'Content-Range': `bytes */${total}` });
           res.end();
           return;
@@ -769,8 +891,10 @@ const server = http.createServer(async (req, res) => {
         fs.createReadStream(filePath).pipe(res);
       }
     } catch {
-      res.writeHead(500);
-      res.end('Error reading file');
+      if (!res.headersSent) {
+        res.writeHead(500);
+        res.end('Error reading file');
+      }
     }
     return;
   }
@@ -932,9 +1056,7 @@ async function handleStudioAction(roomId, data) {
     studioState.slotOrder = studioState.slotOrder.filter(x => x !== n);
     studioState.slotOrder.push(n);
 
-    if (action === 'UPDATE_SLOT' || action === 'AUTO_REGISTER_SLOT') {
-      broadcastToRoom(room.id, { type: 'STUDIO_EVENT', event: { type: 'UPDATE_SLOT', ...slotObj } });
-    }
+    broadcastToRoom(room.id, { type: 'STUDIO_EVENT', event: { type: 'UPDATE_SLOT', ...slotObj } });
     return;
   }
 
@@ -970,6 +1092,8 @@ async function handleStudioAction(roomId, data) {
         src: data.src || '',
         videoUrl: data.videoUrl || data.src || '',
         fallbackSrc: data.fallbackSrc || '',
+        repeatCount: Number(data.repeatCount || 1),
+        repeatEnd: data.repeatEnd !== false,
         iconOnly: data.iconOnly === true,
         showGiftVideo: data.showGiftVideo !== false
       }
@@ -1170,8 +1294,10 @@ async function connectTikTok(roomId, rawUsername) {
       });
     });
 
-    conn.on(DISCONNECT_EVENT, () => {
+    const handleLiveEnded = msg => {
       if (myGen !== room.tikTokConnGen) return;
+      room.activeTikTokConn = null;
+      room.streakTracker.clear();
       room.liveStatus = {
         connected: false,
         connecting: false,
@@ -1181,10 +1307,13 @@ async function connectTikTok(roomId, rawUsername) {
         viewerCount: 0,
         hlsUrl: '',
         flvUrl: '',
-        error: 'Koneksi LIVE terputus dari TikTok'
+        error: msg
       };
       broadcastStatus(room);
-    });
+    };
+
+    conn.on(STREAM_END_EVENT, () => handleLiveEnded('Siaran LIVE telah berakhir'));
+    conn.on(DISCONNECT_EVENT, () => handleLiveEnded('Koneksi LIVE terputus dari TikTok'));
 
     conn.on(ERROR_EVENT, err => {
       if (myGen !== room.tikTokConnGen) return;
@@ -1321,7 +1450,7 @@ wss.on('connection', (ws, req) => {
 
     if (data.type === 'MEMBER_TELEMETRY') {
       if (data.username && data.deviceId) {
-        const v = verifyDeviceLock(data.username, data.deviceId);
+        const v = verifyDeviceLock(data.username, data.deviceId, data);
         if (!v.ok) {
           try { ws.send(JSON.stringify({ type: 'DEVICE_REVOKED', reason: v.reason })); } catch {}
           return;
