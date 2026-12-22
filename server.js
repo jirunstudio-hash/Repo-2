@@ -19,6 +19,7 @@ if (!fs.existsSync(UPLOAD_DIR)) {
 
 const TikTokConn = ttlc.TikTokLiveConnection || ttlc.WebcastPushConnection;
 const GIFT_EVENT = ttlc.WebcastEvent?.GIFT || 'gift';
+const CHAT_EVENT = ttlc.WebcastEvent?.CHAT || 'chat';
 const ROOM_USER_EVENT = ttlc.WebcastEvent?.ROOM_USER || 'roomUser';
 const DISCONNECT_EVENT = ttlc.ControlEvent?.DISCONNECTED || 'disconnected';
 const ERROR_EVENT = ttlc.ControlEvent?.ERROR || 'error';
@@ -583,6 +584,53 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'POST' && pathname === '/api/payment-notify') {
+    try {
+      const payload = await readJsonBody(req, 32 * 1024);
+      const devId = String(payload?.deviceId || '').trim();
+      const msg = {
+        type: 'PAYMENT_UPDATE',
+        event: String(payload?.event || 'status_changed'),
+        deviceId: devId,
+        status: String(payload?.status || ''),
+        expiresAt: payload?.expiresAt || null,
+        roomId: payload?.roomId || null,
+        username: payload?.username || null,
+        amount: payload?.amount || null,
+        durationHours: payload?.durationHours || null,
+        ts: Date.now()
+      };
+      if (devId) {
+        broadcastToRoom('pay_' + sanitizeRoomId(devId), msg);
+      }
+      broadcastToAdmins(msg);
+      sendJson(res, 200, { ok: true });
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/gifts-notify') {
+    try {
+      const payload = await readJsonBody(req, 16 * 1024);
+      const msg = JSON.stringify({
+        type: 'GIFTS_UPDATED',
+        updatedAt: payload?.updatedAt || new Date().toISOString(),
+        ts: Date.now()
+      });
+      for (const client of wss.clients) {
+        if (client.readyState === 1) {
+          try { client.send(msg); } catch {}
+        }
+      }
+      sendJson(res, 200, { ok: true });
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err.message });
+    }
+    return;
+  }
+
   if (req.method === 'POST' && pathname === '/api/member-location') {
     sendJson(res, 410, { ok: false, error: 'Fitur lokasi GPS telah dinonaktifkan' });
     return;
@@ -1089,6 +1137,36 @@ async function connectTikTok(roomId, rawUsername) {
         giftDelta: deltaCount,
         repeatCount: g.repeatCount,
         repeatEnd: g.repeatEnd
+      });
+      broadcastToAdmins({
+        type: 'LIVE_FEED_EVENT',
+        eventType: 'gift',
+        roomId: room.id,
+        hostUsername: room.liveStatus.username || '',
+        username: g.uniqueId,
+        nickname: g.nickname,
+        giftName: g.giftName,
+        coins: g.unitDiamonds * deltaCount,
+        count: deltaCount,
+        ts: Date.now()
+      });
+    });
+
+    conn.on(CHAT_EVENT, ev => {
+      if (myGen !== room.tikTokConnGen) return;
+      const uid = String(ev?.user?.uniqueId || ev?.uniqueId || '').trim();
+      const nick = String(ev?.user?.nickname || ev?.nickname || uid).trim();
+      const comment = String(ev?.comment || '').trim();
+      if (!comment) return;
+      broadcastToAdmins({
+        type: 'LIVE_FEED_EVENT',
+        eventType: 'chat',
+        roomId: room.id,
+        hostUsername: room.liveStatus.username || '',
+        username: uid,
+        nickname: nick,
+        comment: comment.slice(0, 240),
+        ts: Date.now()
       });
     });
 
