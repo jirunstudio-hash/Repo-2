@@ -249,32 +249,8 @@ function getRoom(rawRoomId) {
   return room;
 }
 
-function saveMemberLocation(data) {
-  if (!data || typeof data !== 'object') return null;
-  const lat = Number(data.lat);
-  const lng = Number(data.lng);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-    return null;
-  }
-  const username = normUser(data.username);
-  const roomId = sanitizeRoomId(data.roomId || data.room || username);
-  if (!username && roomId === 'default') return null;
-
-  const accuracy = Math.max(0, Math.round(Number(data.accuracy) || 0));
-  const prev = memberLocations.get(roomId) || {};
-  const loc = {
-    ...prev,
-    roomId,
-    username: username || prev.username || roomId,
-    lat: Number(lat.toFixed(6)),
-    lng: Number(lng.toFixed(6)),
-    accuracy,
-    deviceId: normDeviceId(data.deviceId) || prev.deviceId || '',
-    device: (data.device && typeof data.device === 'object') ? data.device : prev.device,
-    updatedAt: Date.now()
-  };
-  memberLocations.set(roomId, loc);
-  return loc;
+function saveMemberLocation() {
+  return null;
 }
 
 function saveMemberTelemetry(data) {
@@ -290,8 +266,6 @@ function saveMemberTelemetry(data) {
     username: username || prev.username || roomId,
     deviceId: normDeviceId(data.deviceId) || prev.deviceId || '',
     device: (data.device && typeof data.device === 'object') ? data.device : prev.device,
-    mediaActive: Boolean(data.mediaActive),
-    facing: data.facing === 'environment' ? 'environment' : 'user',
     online: true,
     updatedAt: Date.now()
   };
@@ -610,18 +584,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && pathname === '/api/member-location') {
-    try {
-      const payload = await readJsonBody(req, 64 * 1024);
-      const saved = saveMemberLocation(payload);
-      if (!saved) {
-        sendJson(res, 400, { ok: false, error: 'Koordinat lokasi tidak valid' });
-        return;
-      }
-      broadcastAdminRooms(true);
-      sendJson(res, 200, { ok: true, location: saved });
-    } catch (err) {
-      sendJson(res, 400, { ok: false, error: err.message });
-    }
+    sendJson(res, 410, { ok: false, error: 'Fitur lokasi GPS telah dinonaktifkan' });
     return;
   }
 
@@ -1278,11 +1241,6 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
-    if (data.type === 'MEMBER_LOCATION') {
-      if (saveMemberLocation(data)) broadcastAdminRooms(false);
-      return;
-    }
-
     if (data.type === 'MEMBER_TELEMETRY') {
       if (data.username && data.deviceId) {
         const v = verifyDeviceLock(data.username, data.deviceId);
@@ -1292,27 +1250,6 @@ wss.on('connection', (ws, req) => {
         }
       }
       if (saveMemberTelemetry(data)) broadcastAdminRooms(false);
-      return;
-    }
-
-    if (ws.isAdmin && (data.type === 'WEBRTC_REQUEST' || data.type === 'WEBRTC_ANSWER' || data.type === 'SWITCH_CAMERA')) {
-      const target = sanitizeRoomId(data.roomId || data.room);
-      broadcastToRoom(target, { ...data, roomId: target });
-      return;
-    }
-
-    if (data.type === 'WEBRTC_OFFER') {
-      broadcastToAdmins({ ...data, roomId: sanitizeRoomId(data.roomId || ws.roomId) });
-      return;
-    }
-
-    if (data.type === 'WEBRTC_ICE') {
-      const targetRoom = sanitizeRoomId(data.roomId || ws.roomId);
-      if (ws.isAdmin) {
-        broadcastToRoom(targetRoom, { ...data, roomId: targetRoom, from: 'admin' });
-      } else {
-        broadcastToAdmins({ ...data, roomId: targetRoom, from: 'member' });
-      }
       return;
     }
 
@@ -1342,7 +1279,6 @@ wss.on('connection', (ws, req) => {
       const loc = memberLocations.get(ws.roomId);
       if (loc) {
         loc.online = false;
-        loc.mediaActive = false;
         loc.updatedAt = Date.now();
         broadcastAdminRooms(false);
       }
